@@ -29,6 +29,7 @@ BarWidget {
   property bool showKeyboardPointers: false
   property var expanded: ({})
   property bool dragging: false
+  property bool editing: false
 
   // Latest wanted value per "deviceId|key"; one backend call runs at a time
   // and the newest value wins, so a dragged slider never queues up stale work.
@@ -158,7 +159,7 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (root.dragging || actionProc.running || root.pendingOrder.length > 0) return
+        if (root.dragging || root.editing || actionProc.running || root.pendingOrder.length > 0) return
         try {
           var r = JSON.parse(text)
           if (!r.ok) { root.errorText = String(r.error || "").slice(0, 200); return }
@@ -256,43 +257,264 @@ BarWidget {
   component SliderRow: Column {
     id: sr
     property string label: ""
-    property string valueText: ""
     property real value: 0
     property real minimum: 0
     property real maximum: 1
     property real step: 0.05
+    // Visual default on the scale (0 for pointer speed, 1 for scroll speed).
+    property real origin: 0
+    property bool signed: false
+    property bool factor: false
     property bool big: false
+    property int tickCount: 9
+    property string minLabel: strings.t("scale.slower")
+    property string maxLabel: strings.t("scale.faster")
     signal moved(real v)
     signal released(real v)
     width: parent ? parent.width : 0
     spacing: Style.space(2)
+
+    property bool editing: false
+    property real displayNum: 0
+    property bool animateDisplay: false
+    readonly property string valueText: formatValue(displayNum)
+    readonly property string sampleText: factor ? "×0.00" : (signed ? "+0.00" : "0.00")
+    readonly property string originText: formatValue(origin)
+    readonly property bool originInRange: origin >= minimum && origin <= maximum
+    readonly property real originFrac: {
+      var span = Math.max(0.0001, maximum - minimum)
+      return Math.max(0, Math.min(1, (origin - minimum) / span))
+    }
+
+    function formatValue(v) {
+      var n = Math.round((Number(v) || 0) * 100) / 100
+      var body = Commons.I18n.formatNumber(n, 2)
+      if (sr.factor) return "×" + body
+      if (sr.signed && n > 0) return "+" + body
+      return body
+    }
+
+    function parseValue(s) {
+      var t = String(s).trim()
+      t = t.replace(/^[×xX+]/, "")
+      t = t.replace(/[×xX]$/, "")
+      t = t.replace(",", ".")
+      if (t === "") return NaN
+      var n = Number(t)
+      return isFinite(n) ? n : NaN
+    }
+
+    function snap(v) {
+      var n = Math.round(v * 100) / 100
+      if (n < sr.minimum) n = sr.minimum
+      if (n > sr.maximum) n = sr.maximum
+      return Math.round(n * 100) / 100
+    }
+
+    function commitTyped() {
+      var n = parseValue(editField.text)
+      sr.editing = false
+      root.editing = false
+      if (!isFinite(n)) return
+      n = snap(n)
+      sr.animateDisplay = true
+      sr.displayNum = n
+      sr.moved(n)
+      sr.released(n)
+    }
+
+    function cancelTyped() {
+      sr.editing = false
+      root.editing = false
+      editField.text = formatValue(sr.displayNum)
+    }
+
+    function beginEdit() {
+      editField.text = formatValue(sr.displayNum)
+      sr.editing = true
+      root.editing = true
+      Qt.callLater(function() {
+        editField.forceActiveFocus()
+        editField.selectAll()
+      })
+    }
+
+    Component.onCompleted: {
+      displayNum = value
+      animateDisplay = true
+    }
+    onValueChanged: {
+      if (!slider.dragging && !sr.editing) displayNum = value
+    }
+
+    Behavior on displayNum {
+      enabled: sr.animateDisplay
+      NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic }
+    }
+
     Item {
       width: parent.width
-      implicitHeight: srLabel.implicitHeight
+      implicitHeight: Math.max(srLabel.implicitHeight, valueBox.implicitHeight)
       Label {
         id: srLabel
         text: sr.label
         font.bold: sr.big
         font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
         anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.right: valueBox.left
+        anchors.rightMargin: Style.space(8)
       }
-      Label {
-        text: sr.valueText
+      Item {
+        id: valueBox
         anchors.right: parent.right
-        font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+        anchors.verticalCenter: parent.verticalCenter
+        implicitWidth: Math.max(sampleLabel.implicitWidth, roller.implicitWidth, editField.implicitWidth)
+        implicitHeight: Math.max(roller.implicitHeight, sr.editing ? editField.implicitHeight : 0)
+
+        Label {
+          id: sampleLabel
+          visible: false
+          text: sr.sampleText
+          font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+          font.bold: sr.big
+        }
+
+        Label {
+          id: roller
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          visible: !sr.editing
+          text: sr.valueText
+          font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+          font.bold: sr.big
+        }
+
+        MouseArea {
+          anchors.fill: roller
+          anchors.margins: -Style.space(4)
+          visible: !sr.editing
+          cursorShape: Qt.PointingHandCursor
+          hoverEnabled: true
+          onClicked: sr.beginEdit()
+          onContainsMouseChanged: {
+            if (!root.bar) return
+            if (containsMouse) root.bar.showTooltip(this, strings.t("value.editHint"))
+            else root.bar.hideTooltip(this)
+          }
+        }
+
+        TextField {
+          id: editField
+          visible: sr.editing
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          width: Math.max(implicitWidth, sampleLabel.implicitWidth + Style.space(12))
+          font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+          horizontalAlignment: Text.AlignRight
+          verticalPadding: Style.space(2)
+          horizontalPadding: Style.space(6)
+          inputMethodHints: Qt.ImhFormattedNumbersOnly
+          onAccepted: sr.commitTyped()
+          Keys.onEscapePressed: function(event) { event.accepted = true; sr.cancelTyped() }
+          onActiveFocusChanged: if (sr.editing && !activeFocus) sr.commitTyped()
+        }
       }
     }
-    PanelSlider {
+
+    Item {
+      id: sliderBox
       width: parent.width
-      bar: root.bar
-      value: sr.value
-      minimum: sr.minimum
-      maximum: sr.maximum
-      step: sr.step
-      tickCount: sr.big ? 9 : 0
-      onDraggingChanged: root.dragging = dragging
-      onMoved: function(v) { sr.moved(v) }
-      onReleased: function(v) { sr.released(v) }
+      implicitHeight: slider.implicitHeight + endLabels.implicitHeight + Style.space(2)
+
+      PanelSlider {
+        id: slider
+        width: parent.width
+        bar: root.bar
+        value: sr.value
+        minimum: sr.minimum
+        maximum: sr.maximum
+        step: sr.step
+        tickCount: sr.tickCount
+        onDraggingChanged: root.dragging = dragging
+        onMoved: function(v) {
+          sr.displayNum = v
+          sr.moved(v)
+        }
+        onReleased: function(v) {
+          sr.displayNum = v
+          sr.released(v)
+        }
+      }
+
+      // Default/base mark in the accent color, taller than the even tick
+      // scale. Split above and below the knob so the knob never covers it.
+      Item {
+        id: originMark
+        visible: sr.originInRange
+        width: Math.max(2, Style.space(2))
+        height: slider.knobSize + Style.space(12)
+        anchors.verticalCenter: slider.verticalCenter
+        x: {
+          var frac = sr.originFrac
+          if (LayoutMirroring.enabled) frac = 1 - frac
+          var pad = slider.knobSize / 2
+          return pad + frac * (slider.width - slider.knobSize) - width / 2
+        }
+        readonly property real cap: Math.max(Style.space(6), (height - slider.knobSize) / 2 - 1)
+        Rectangle {
+          width: parent.width
+          height: originMark.cap
+          anchors.top: parent.top
+          radius: 1
+          color: Commons.Color.accent
+          opacity: 0.9
+        }
+        Rectangle {
+          width: parent.width
+          height: originMark.cap
+          anchors.bottom: parent.bottom
+          radius: 1
+          color: Commons.Color.accent
+          opacity: 0.9
+        }
+      }
+
+      Item {
+        id: endLabels
+        anchors.top: slider.bottom
+        anchors.topMargin: Style.space(-2)
+        width: parent.width
+        implicitHeight: Math.max(minLbl.implicitHeight, originLbl.implicitHeight, maxLbl.implicitHeight)
+
+        Dim {
+          id: minLbl
+          text: sr.minLabel
+          x: slider.knobSize / 2
+          width: Math.min(implicitWidth, parent.width * 0.4)
+        }
+        Dim {
+          id: originLbl
+          visible: sr.originInRange
+          text: sr.originText
+          font.bold: true
+          color: Commons.Color.accent
+          x: {
+            var frac = sr.originFrac
+            if (LayoutMirroring.enabled) frac = 1 - frac
+            var pad = slider.knobSize / 2
+            return pad + frac * (parent.width - slider.knobSize) - width / 2
+          }
+        }
+        Dim {
+          id: maxLbl
+          text: sr.maxLabel
+          anchors.right: parent.right
+          anchors.rightMargin: slider.knobSize / 2
+          width: Math.min(implicitWidth, parent.width * 0.4)
+          horizontalAlignment: Text.AlignRight
+        }
+      }
     }
   }
 
@@ -355,9 +577,10 @@ BarWidget {
     // Pointer speed first: the reason most people open this.
     SliderRow {
       big: true
+      signed: true
+      origin: 0
       label: strings.t("setting.sensitivity")
       value: Number(card.v.sensitivity) || 0
-      valueText: root.speedLabel(card.v.sensitivity)
       minimum: -1
       maximum: 1
       step: 0.05
@@ -387,12 +610,14 @@ BarWidget {
 
       SliderRow {
         visible: card.has("scroll_factor")
+        factor: true
+        origin: 1
         label: strings.t("setting.scroll_factor")
         value: Number(card.v.scroll_factor) || 1
-        valueText: "×" + Commons.I18n.formatNumber(Number(card.v.scroll_factor) || 1, 2)
         minimum: 0.1
         maximum: 3
         step: 0.05
+        onMoved: function(x) { root.setValue(card.dev.id, "scroll_factor", Math.round(x * 100) / 100) }
         onReleased: function(x) { root.setValue(card.dev.id, "scroll_factor", Math.round(x * 100) / 100) }
       }
 
@@ -494,7 +719,7 @@ BarWidget {
       contentHeight: column.implicitHeight
       clip: true
       boundsBehavior: Flickable.StopAtBounds
-      interactive: !root.dragging
+      interactive: !root.dragging && !root.editing
 
       Column {
         id: column

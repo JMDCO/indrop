@@ -27,6 +27,8 @@ For each device it shows only the settings that apply:
 | Left+right click for middle click (no middle button) | ✓ | ✓ (non-clickpads) | ✓ |
 | Hold a button and move to scroll | ✓ (if it has middle/side buttons) | | ✓ |
 
+Each slider has a tick scale, a distinct mark at the default (0 for pointer speed, 1× for scroll speed), and Slower / Faster labels at the ends. The number rolls as you drag, and you can click it to type an exact value (Enter applies, Escape cancels).
+
 It also shows what the hardware has: vertical and side (horizontal) wheels, hi-res wheels, button count, back/forward buttons, finger count and whether a trackpad is a clickpad.
 
 ## Install

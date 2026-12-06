@@ -49,5 +49,11 @@
   "button.extra2": "Extra 2",
   "note.remap": "Extra buttons and wheels are detected. Remapping them isn't in InDrop yet; Hyprland binds can use them as mouse:275 (back) and mouse:276 (forward).",
   "action.reset": "Reset this device to defaults",
-  "keyboardPointers": { "one": "%1 keyboard pointer interface (mouse keys)", "other": "%1 keyboard pointer interfaces (mouse keys)" }
+  "keyboardPointers": {
+    "one": "%1 keyboard pointer interface (mouse keys)",
+    "other": "%1 keyboard pointer interfaces (mouse keys)"
+  },
+  "scale.slower": "Slower",
+  "scale.faster": "Faster",
+  "value.editHint": "Click to type an exact value"
 }
