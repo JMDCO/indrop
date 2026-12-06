@@ -27,7 +27,7 @@ For each device it shows only the settings that apply:
 | Left+right click for middle click (no middle button) | ✓ | ✓ (non-clickpads) | ✓ |
 | Hold a button and move to scroll | ✓ (if it has middle/side buttons) | | ✓ |
 
-Each slider has a tick scale, a distinct mark at the default (0 for pointer speed, 1× for scroll speed), and Slower / Faster labels at the ends. The number rolls as you drag, and you can click it to type an exact value (Enter applies, Escape cancels).
+Each slider is a multiplier in × notation, with ×1.00 marked as the default (at the center of the scale) and Slower / Faster labels at the ends. Pointer speed maps Hyprland's sensitivity (−1 to 1) onto ×0.00–×2.00, so ×1.00 is the default. Scroll speed is relative to your system default (`input:touchpad:scroll_factor` for trackpads, `input:scroll_factor` for mice): ×1.00 keeps that default, and the value Hyprland gets is default × the shown multiplier (range ×0.25–×4.00, logarithmic so ×1.00 sits in the center). The number rolls as you drag, and you can click it to type an exact multiplier (Enter applies, Escape cancels).
 
 It also shows what the hardware has: vertical and side (horizontal) wheels, hi-res wheels, button count, back/forward buttons, finger count and whether a trackpad is a clickpad.
 
@@ -69,7 +69,7 @@ IPC (for keybinds): `omarchy-shell mickjay.indrop toggle|open|close`.
 
 - **No button or wheel remapping yet.** Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
 - Two identical devices plugged in at once share one set of settings (Hyprland names them by product name).
-- Per-device scroll speed replaces (does not multiply) Hyprland's global factor for that device: `input:touchpad:scroll_factor` for trackpads, `input:scroll_factor` for mice. Hyprland does apply it to two-finger scroll. Chromium and Electron apps often barely show the change because they rescale Wayland touchpad axis events; compare in a native app (Folio, the desktop). Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
+- Scroll speed is stored as Hyprland's real `scroll_factor` (your system default times the multiplier on the slider). ×1.00 means “leave my default”. Chromium and Electron apps often show less of a change because they rescale Wayland touchpad axis events. Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
 - Planned: optionally ask the system's local AI agent for a friendly name for odd devices (must stay optional and offline-safe).

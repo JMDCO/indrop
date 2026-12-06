@@ -138,9 +138,33 @@ BarWidget {
     return parts.join(" · ")
   }
 
-  function speedLabel(v) {
-    var n = Number(v) || 0
-    return (n > 0 ? "+" : "") + Commons.I18n.formatNumber(n, 2)
+  // Display units are always a multiplier (×1.00 = system/Hyprland default).
+  // Pointer speed: Hyprland sensitivity s in [-1, 1] is shown as s + 1 (×0.00..×2.00).
+  // Scroll speed: shown = stored / system default, stored = default × shown.
+  function scrollDefault(d) {
+    var n = Number(d && d.defaults && d.defaults.scroll_factor)
+    return (isFinite(n) && n > 0) ? n : 1
+  }
+  function sensitivityShown(s) {
+    return (Number(s) || 0) + 1
+  }
+  function shownToSensitivity(x) {
+    var n = Math.round((Number(x) - 1) * 100) / 100
+    if (n < -1) n = -1
+    if (n > 1) n = 1
+    return n
+  }
+  function scrollShown(d) {
+    var def = root.scrollDefault(d)
+    var cur = Number(d && d.values && d.values.scroll_factor)
+    if (!isFinite(cur)) cur = def
+    return cur / def
+  }
+  function shownToScroll(x, d) {
+    var n = root.scrollDefault(d) * Number(x)
+    if (n < 0.05) n = 0.05
+    if (n > 5) n = 5
+    return Math.round(n * 1000) / 1000
   }
 
   function onBackendError(text) {
@@ -261,10 +285,9 @@ BarWidget {
     property real minimum: 0
     property real maximum: 1
     property real step: 0.05
-    // Visual default on the scale (0 for pointer speed, 1 for scroll speed).
-    property real origin: 0
-    property bool signed: false
-    property bool factor: false
+    // Visual default on the scale. Both sliders use a multiplier with ×1.00 as the default.
+    property real origin: 1
+    property bool logarithmic: false
     property bool big: false
     property int tickCount: 9
     property string minLabel: strings.t("scale.slower")
@@ -279,20 +302,32 @@ BarWidget {
     property real displayNum: 0
     property bool animateDisplay: false
     readonly property string valueText: formatValue(displayNum)
-    readonly property string sampleText: factor ? "×0.00" : (signed ? "+0.00" : "0.00")
+    readonly property string sampleText: "×0.00"
     readonly property string originText: formatValue(origin)
     readonly property bool originInRange: origin >= minimum && origin <= maximum
     readonly property real originFrac: {
-      var span = Math.max(0.0001, maximum - minimum)
-      return Math.max(0, Math.min(1, (origin - minimum) / span))
+      if (sr.logarithmic) {
+        var lo = Math.log(Math.max(sr.minimum, 0.001))
+        var hi = Math.log(Math.max(sr.maximum, 0.001))
+        var mid = Math.log(Math.max(sr.origin, 0.001))
+        return Math.max(0, Math.min(1, (mid - lo) / Math.max(0.0001, hi - lo)))
+      }
+      var span = Math.max(0.0001, sr.maximum - sr.minimum)
+      return Math.max(0, Math.min(1, (sr.origin - sr.minimum) / span))
     }
 
     function formatValue(v) {
       var n = Math.round((Number(v) || 0) * 100) / 100
-      var body = Commons.I18n.formatNumber(n, 2)
-      if (sr.factor) return "×" + body
-      if (sr.signed && n > 0) return "+" + body
-      return body
+      return "×" + Commons.I18n.formatNumber(n, 2)
+    }
+
+    function toSlider(v) {
+      if (!sr.logarithmic) return v
+      return Math.log(Math.max(Number(v) || sr.minimum, 0.001))
+    }
+    function fromSlider(v) {
+      if (!sr.logarithmic) return v
+      return Math.exp(v)
     }
 
     function parseValue(s) {
@@ -432,19 +467,21 @@ BarWidget {
         id: slider
         width: parent.width
         bar: root.bar
-        value: sr.value
-        minimum: sr.minimum
-        maximum: sr.maximum
-        step: sr.step
+        value: sr.toSlider(sr.value)
+        minimum: sr.toSlider(sr.minimum)
+        maximum: sr.toSlider(sr.maximum)
+        step: sr.logarithmic ? (sr.toSlider(sr.maximum) - sr.toSlider(sr.minimum)) / 100 : sr.step
         tickCount: sr.tickCount
         onDraggingChanged: root.dragging = dragging
         onMoved: function(v) {
-          sr.displayNum = v
-          sr.moved(v)
+          var shown = sr.snap(sr.fromSlider(v))
+          sr.displayNum = shown
+          sr.moved(shown)
         }
         onReleased: function(v) {
-          sr.displayNum = v
-          sr.released(v)
+          var shown = sr.snap(sr.fromSlider(v))
+          sr.displayNum = shown
+          sr.released(shown)
         }
       }
 
@@ -591,15 +628,14 @@ BarWidget {
     // Pointer speed first: the reason most people open this.
     SliderRow {
       big: true
-      signed: true
-      origin: 0
+      origin: 1
       label: strings.t("setting.sensitivity")
-      value: Number(card.v.sensitivity) || 0
-      minimum: -1
-      maximum: 1
+      value: root.sensitivityShown(card.v.sensitivity)
+      minimum: 0
+      maximum: 2
       step: 0.05
-      onMoved: function(x) { root.setValue(card.dev.id, "sensitivity", Math.round(x * 100) / 100) }
-      onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", Math.round(x * 100) / 100) }
+      onMoved: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
+      onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
     }
 
     Column {
@@ -624,20 +660,16 @@ BarWidget {
 
       SliderRow {
         visible: card.has("scroll_factor")
-        factor: true
-        origin: {
-          var d = card.dev.defaults && card.dev.defaults.scroll_factor
-          var n = Number(d)
-          return isFinite(n) && n > 0 ? n : 1
-        }
+        logarithmic: true
+        origin: 1
+        minimum: 0.25
+        maximum: 4
+        step: 0.05
         note: card.dev.kind === "touchpad" ? strings.t("setting.scroll_factor.hint") : ""
         label: strings.t("setting.scroll_factor")
-        value: Number(card.v.scroll_factor) || 1
-        minimum: 0.1
-        maximum: 3
-        step: 0.05
-        onMoved: function(x) { root.setValue(card.dev.id, "scroll_factor", Math.round(x * 100) / 100) }
-        onReleased: function(x) { root.setValue(card.dev.id, "scroll_factor", Math.round(x * 100) / 100) }
+        value: root.scrollShown(card.dev)
+        onMoved: function(x) { root.setValue(card.dev.id, "scroll_factor", root.shownToScroll(x, card.dev)) }
+        onReleased: function(x) { root.setValue(card.dev.id, "scroll_factor", root.shownToScroll(x, card.dev)) }
       }
 
       SwitchRow {
