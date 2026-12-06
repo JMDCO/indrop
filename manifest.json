@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "mickjay.indrop",
+  "id": "jmdco.indrop",
   "name": "InDrop",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "author": "Mick Jay",
   "license": "MIT",
   "description": "Input Dropdown: a bar menu for your mice, trackpads, trackpoints and trackballs. Pointer speed, acceleration, scrolling, tap-to-click and more per device, applied live and saved.",

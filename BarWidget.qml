@@ -13,7 +13,7 @@ import qs.Ui
 // Bluetooth) pointers appear and disappear.
 BarWidget {
   id: root
-  moduleName: "mickjay.indrop"
+  moduleName: "jmdco.indrop"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -215,9 +215,9 @@ BarWidget {
 
   onPopupOpenChanged: if (popupOpen) refresh()
 
-  // omarchy-shell mickjay.indrop toggle | open | close
+  // omarchy-shell jmdco.indrop toggle | open | close
   IpcHandler {
-    target: "mickjay.indrop"
+    target: "jmdco.indrop"
     function open(): void { root.popupOpen = true }
     function close(): void { root.popupOpen = false }
     function toggle(): void { root.popupOpen = !root.popupOpen }

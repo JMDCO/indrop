@@ -4,6 +4,8 @@ A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devic
 
 The bar icon is a single generic pointer (the same Nerd Font `md-cursor_default` glyph the bar already uses), no matter which devices are plugged in.
 
+The plugin id is `jmdco.indrop`. The intended public repository is https://github.com/JMDCO/indrop (not published yet).
+
 ## What it shows
 
 InDrop lists **pointer devices only**: mice, trackpads, trackpoints (the ThinkPad nub), trackballs, and pointers built into keyboards. Plain keyboards, power buttons and other input nodes are left out.
@@ -34,8 +36,8 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 ## Install
 
 ```bash
-omarchy plugin add <git-url> --enable
-omarchy bar put mickjay.indrop --after omarchy.agents   # or wherever you like it
+omarchy plugin add https://github.com/JMDCO/indrop --enable
+omarchy bar put jmdco.indrop --after omarchy.agents   # or wherever you like it
 ```
 
 The first time you open it, InDrop offers **Enable saving**. That copies `hypr/indrop.lua` to `~/.config/hypr/indrop.lua` and adds one line to `~/.config/hypr/hyprland.lua` (after `require("hypr.input")`, with a timestamped backup of the file first):
@@ -44,7 +46,7 @@ The first time you open it, InDrop offers **Enable saving**. That copies `hypr/i
 require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-device pointer settings
 ```
 
-`require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/mickjay.indrop/bin/indrop install-hypr`.
+`require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
 
 ## How it works
 
@@ -63,7 +65,7 @@ bin/indrop reset <device-id> [key,key]
 bin/indrop status
 ```
 
-IPC (for keybinds): `omarchy-shell mickjay.indrop toggle|open|close`.
+IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
 
 ## Limitations (v0.1)
 
