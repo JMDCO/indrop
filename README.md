@@ -2,7 +2,7 @@
 
 A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
 
-The bar icon follows the pointer you used last: a mouse, a trackpad, or a generic pointer for everything else (trackpoints, trackballs, keyboard pointing sticks). Until something has been used since the shell started, it follows the same order as the list (trackpad first, then the others).
+The bar icon is a single generic pointer (the same Nerd Font `md-cursor_default` glyph the bar already uses), no matter which devices are plugged in.
 
 ## What it shows
 
@@ -10,7 +10,7 @@ InDrop lists **pointer devices only**: mice, trackpads, trackpoints (the ThinkPa
 
 - A device that shows up as several input nodes (an Apple Magic Trackpad 2, an MMO mouse whose side keys use a keyboard interface) is grouped into **one entry** by its libinput device group.
 - A keyboard's "mouse keys" interface (many keyboards expose one for macros) is tucked under a collapsed **keyboard pointer interfaces** row instead of being listed as a mouse.
-- USB and Bluetooth pointers are picked up when they connect; the list rescans every few seconds while the dropdown is open. A small helper also stays running so the bar icon can follow the last-used USB pointer.
+- USB and Bluetooth pointers are picked up when they connect; the list rescans every few seconds while the dropdown is open. Nothing runs while it's closed.
 
 For each device it shows only the settings that apply:
 
@@ -61,7 +61,6 @@ bin/indrop list                       # JSON: devices, capabilities, current val
 bin/indrop set <device-id> sensitivity 0.3
 bin/indrop reset <device-id> [key,key]
 bin/indrop status
-bin/indrop watch                       # JSON lines when the last-used USB pointer changes
 ```
 
 IPC (for keybinds): `omarchy-shell mickjay.indrop toggle|open|close`.
@@ -73,7 +72,6 @@ IPC (for keybinds): `omarchy-shell mickjay.indrop toggle|open|close`.
 - Scroll speed is stored as Hyprland's real `scroll_factor` (your system default times the multiplier on the slider). ×1.00 means “leave my default”. Chromium and Electron apps often show less of a change because they rescale Wayland touchpad axis events. Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
-- The last-used icon is detected from the kernel's world-readable USB `urbnum` counter (no sudo, no `input` group, no opening `/dev/input/event*`). Hyprland's IPC does not report which pointer moved, and evdev nodes for mice and trackpads are not user-readable on Omarchy. This works for dedicated USB pointers (a Magic Trackpad, a standalone USB mouse). It cannot see Bluetooth, i2c or PS/2 pointers, or a USB receiver that is also a keyboard (typing would look like pointer motion). In those cases the icon stays on the last USB pointer that was seen, or on the list-order fallback.
 - Planned: optionally ask the system's local AI agent for a friendly name for odd devices (must stay optional and offline-safe).
 
 ## License

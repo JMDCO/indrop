@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """InDrop backend: find pointer devices, read and apply Hyprland per-device input settings.
 
-Commands (all print one JSON object on stdout, except watch):
+Commands (all print one JSON object on stdout):
   indrop list                      Pointer devices, their capabilities and current settings
   indrop set <device-id> <key> <value>   Apply live (hyprctl eval) and save to the data file
   indrop reset <device-id> [key,key]  Drop InDrop overrides for a device (or some keys) and reload Hyprland
   indrop status                    Whether the Hyprland loader is installed
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
-  indrop watch                     JSON lines as the last-used USB pointer changes (no privileges)
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
 they are never interpolated into shell commands, and are escaped as Lua strings
@@ -280,11 +279,9 @@ def apply_live(name, key, value):
         raise RuntimeError(text or "hyprctl eval failed")
 
 
-def build_devices(nodes=None, hd=None):
-    if nodes is None:
-        nodes = scan_evdev()
-    if hd is None:
-        hd = hypr_devices()
+def build_devices():
+    nodes = scan_evdev()
+    hd = hypr_devices()
     hypr_mice = [m.get("name", "") for m in (hd or {}).get("mice", [])]
     by_internal = {}
     for n in nodes:
@@ -424,129 +421,6 @@ def find_device(devid):
 
 
 
-def usb_device_path(event):
-    """Sysfs USB device that owns this evdev node, if it exposes urbnum (world-readable)."""
-    start = os.path.realpath(os.path.join("/sys/class/input", event, "device"))
-    cur = start
-    for _ in range(16):
-        if os.path.isfile(os.path.join(cur, "urbnum")) and os.path.isfile(os.path.join(cur, "idVendor")):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    return None
-
-
-def read_urbnum(usb_path):
-    raw = read(os.path.join(usb_path, "urbnum"))
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
-def activity_targets(devices, nodes):
-    """Pointer devices we can watch without opening /dev/input/event*.
-
-    USB urbnum is readable without being in the input group and stays still
-    when the device is idle. A USB device shared with a keyboard in another
-    InDrop group (typical wireless combo receiver) is skipped, because typing
-    would look like pointer motion. Bluetooth, i2c and PS/2 pointers have no
-    urbnum, so they cannot be watched this way.
-    """
-    by_group = {}
-    node_usb = {}
-    for n in nodes:
-        by_group.setdefault(n["group"], []).append(n)
-        node_usb[n["event"]] = usb_device_path(n["event"])
-
-    targets = []
-    for d in devices:
-        if d["role"] != "pointer":
-            continue
-        paths = []
-        for n in by_group.get(d["id"], []):
-            if node_kind(n):
-                path = node_usb.get(n["event"])
-                if path:
-                    paths.append(path)
-        # Unique paths, stable order
-        seen, uniq = set(), []
-        for path in paths:
-            if path not in seen:
-                seen.add(path)
-                uniq.append(path)
-        if len(uniq) != 1:
-            d["activity"] = {"watchable": False, "reason": "no-usb-urbnum" if not uniq else "multiple-usb"}
-            continue
-        path = uniq[0]
-        shared_keyboard = False
-        for n in nodes:
-            if node_usb.get(n["event"]) != path:
-                continue
-            if n["group"] != d["id"] and n["props"].get("ID_INPUT_KEYBOARD") == "1":
-                shared_keyboard = True
-                break
-        if shared_keyboard:
-            d["activity"] = {"watchable": False, "reason": "shared-usb-keyboard"}
-            continue
-        d["activity"] = {"watchable": True, "usb": path}
-        targets.append({"id": d["id"], "kind": d["kind"], "name": d["name"], "path": path})
-    return targets
-
-
-def cmd_watch():
-    """Follow last-used USB pointer; print a JSON line only when it changes."""
-    last_counts = {}
-    last_id = None
-    targets = []
-    next_scan = 0.0
-    next_hypr = 0.0
-    hd = None
-    poll = 0.25
-    rescan = 5.0
-    hypr_ttl = 15.0
-    while True:
-        now = time.monotonic()
-        if now >= next_scan:
-            if now >= next_hypr:
-                hd = hypr_devices()
-                next_hypr = now + hypr_ttl
-            nodes = scan_evdev()
-            devices, _ = build_devices(nodes=nodes, hd=hd)
-            targets = activity_targets(devices, nodes)
-            next_scan = now + rescan
-            ids = {t["id"] for t in targets}
-            if last_id and last_id not in ids:
-                last_id = None
-                sys.stdout.write(json.dumps({"ok": True, "id": None, "kind": None, "name": None}) + "\n")
-                sys.stdout.flush()
-            live_paths = {t["path"] for t in targets}
-            last_counts = {p: n for p, n in last_counts.items() if p in live_paths}
-        # One target per USB path (grouped devices share a path).
-        by_path = {t["path"]: t for t in targets}
-        winner, best_delta = None, 0
-        for path, t in by_path.items():
-            n = read_urbnum(path)
-            if n is None:
-                continue
-            prev = last_counts.get(path)
-            last_counts[path] = n
-            if prev is None or n <= prev:
-                continue
-            delta = n - prev
-            if delta > best_delta:
-                best_delta = delta
-                winner = t
-        if winner and winner["id"] != last_id:
-            last_id = winner["id"]
-            sys.stdout.write(json.dumps({
-                "ok": True, "id": winner["id"], "kind": winner["kind"], "name": winner["name"]
-            }) + "\n")
-            sys.stdout.flush()
-        time.sleep(poll)
-
 
 def cmd_list():
     devices, hypr_ok = build_devices()
@@ -633,9 +507,6 @@ def main(argv):
             res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
         elif cmd == "install-hypr":
             res = cmd_install_hypr()
-        elif cmd == "watch":
-            cmd_watch()
-            return 0
         else:
             print(__doc__)
             return 2
