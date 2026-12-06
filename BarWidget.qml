@@ -269,6 +269,7 @@ BarWidget {
     property int tickCount: 9
     property string minLabel: strings.t("scale.slower")
     property string maxLabel: strings.t("scale.faster")
+    property string note: ""
     signal moved(real v)
     signal released(real v)
     width: parent ? parent.width : 0
@@ -499,11 +500,17 @@ BarWidget {
           text: sr.originText
           font.bold: true
           color: Commons.Color.accent
+          // Keep the label under the mark when there is room; otherwise
+          // slide it just inside the end labels so it doesn't write over them.
           x: {
             var frac = sr.originFrac
             if (LayoutMirroring.enabled) frac = 1 - frac
             var pad = slider.knobSize / 2
-            return pad + frac * (parent.width - slider.knobSize) - width / 2
+            var desired = pad + frac * (parent.width - slider.knobSize) - width / 2
+            var left = minLbl.x + minLbl.width + Style.space(6)
+            var right = maxLbl.x - width - Style.space(6)
+            if (right < left) return desired
+            return Math.max(left, Math.min(right, desired))
           }
         }
         Dim {
@@ -515,6 +522,13 @@ BarWidget {
           horizontalAlignment: Text.AlignRight
         }
       }
+    }
+
+    Dim {
+      width: parent.width
+      visible: sr.note !== ""
+      text: sr.note
+      wrapMode: Text.WordWrap
     }
   }
 
@@ -611,7 +625,12 @@ BarWidget {
       SliderRow {
         visible: card.has("scroll_factor")
         factor: true
-        origin: 1
+        origin: {
+          var d = card.dev.defaults && card.dev.defaults.scroll_factor
+          var n = Number(d)
+          return isFinite(n) && n > 0 ? n : 1
+        }
+        note: card.dev.kind === "touchpad" ? strings.t("setting.scroll_factor.hint") : ""
         label: strings.t("setting.scroll_factor")
         value: Number(card.v.scroll_factor) || 1
         minimum: 0.1

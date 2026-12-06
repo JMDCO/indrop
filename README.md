@@ -69,7 +69,7 @@ IPC (for keybinds): `omarchy-shell mickjay.indrop toggle|open|close`.
 
 - **No button or wheel remapping yet.** Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
 - Two identical devices plugged in at once share one set of settings (Hyprland names them by product name).
-- Per-device scroll speed replaces the global `scroll_factor` for that device instead of multiplying it.
+- Per-device scroll speed replaces (does not multiply) Hyprland's global factor for that device: `input:touchpad:scroll_factor` for trackpads, `input:scroll_factor` for mice. Hyprland does apply it to two-finger scroll. Chromium and Electron apps often barely show the change because they rescale Wayland touchpad axis events; compare in a native app (Folio, the desktop). Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
 - Planned: optionally ask the system's local AI agent for a friendly name for odd devices (must stay optional and offline-safe).

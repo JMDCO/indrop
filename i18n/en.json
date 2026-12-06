@@ -55,5 +55,6 @@
   },
   "scale.slower": "Slower",
   "scale.faster": "Faster",
-  "value.editHint": "Click to type an exact value"
+  "value.editHint": "Click to type an exact value",
+  "setting.scroll_factor.hint": "The mark is your system default. Hyprland applies this to the trackpad. Chromium and Electron apps (including this chat) often barely show the change — compare in Folio or on the desktop."
 }

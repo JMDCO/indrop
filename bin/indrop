@@ -378,8 +378,15 @@ def with_values(devices):
     data = load_data()
     cache = {}
     for d in devices:
-        values, overridden = {}, []
+        values, defaults, overridden = {}, {}, []
         for key in d["settings"]:
+            opt = global_option(key, d["kind"])
+            if opt not in cache:
+                cache[opt] = hypr_option(opt)
+            default = cache[opt]
+            if key == "accel_profile" and not default:
+                default = ""  # libinput default (adaptive for most devices)
+            defaults[key] = default
             v = None
             for hn in d["hyprNames"]:
                 if key in data.get(hn, {}):
@@ -389,15 +396,9 @@ def with_values(devices):
                     except ValueError:
                         v = None
                     break
-            if v is None:
-                opt = global_option(key, d["kind"])
-                if opt not in cache:
-                    cache[opt] = hypr_option(opt)
-                v = cache[opt]
-                if key == "accel_profile" and not v:
-                    v = ""  # libinput default (adaptive for most devices)
-            values[key] = v
+            values[key] = default if v is None else v
         d["values"] = values
+        d["defaults"] = defaults
         d["overridden"] = overridden
     return devices
 
