@@ -8,9 +8,10 @@ import qs.Ui
 // InDrop: a pointer icon in the bar that opens a card of per-device pointer
 // settings. Device discovery and every write go through bin/indrop, which
 // treats device names as data and applies changes with `hyprctl eval`.
-// Idle cost: nothing runs until the card is opened; while it is open the
-// device list is rescanned every few seconds so hotplugged (USB or
-// Bluetooth) pointers appear and disappear.
+// Idle cost: a lightweight `indrop watch` process polls USB urbnum a few
+// times a second so the bar icon can follow the last-used pointer. While
+// the card is open the device list is also rescanned every few seconds so
+// hotplugged (USB or Bluetooth) pointers appear and disappear.
 BarWidget {
   id: root
   moduleName: "mickjay.indrop"
@@ -38,7 +39,29 @@ BarWidget {
 
   readonly property var pointerDevices: devices.filter(function(d) { return d.role === "pointer" })
   readonly property var keyboardPointers: devices.filter(function(d) { return d.role !== "pointer" })
-  readonly property bool hasTouchpad: pointerDevices.some(function(d) { return d.kind === "touchpad" })
+
+  // Last pointer that produced USB activity since the shell started. Empty
+  // until something is used, then the icon follows that device's kind.
+  property string lastUsedId: ""
+  property string lastUsedKind: ""
+
+  // Nerd Font Material Design glyphs already used by the bar (md-trackpad,
+  // md-mouse, md-cursor_default). Size and color come from WidgetButton.
+  readonly property string iconTrackpad: "\u{F07F8}"
+  readonly property string iconMouse: "\u{F037D}"
+  readonly property string iconPointer: "\u{F01C0}"
+
+  readonly property string iconKind: {
+    if (lastUsedKind) return lastUsedKind
+    if (pointerDevices.length) return pointerDevices[0].kind
+    return ""
+  }
+  readonly property string iconGlyph: {
+    var k = iconKind
+    if (k === "touchpad") return iconTrackpad
+    if (k === "mouse") return iconMouse
+    return iconPointer
+  }
 
   function close() { popupOpen = false }
 
@@ -226,11 +249,35 @@ BarWidget {
     function toggle(): void { root.popupOpen = !root.popupOpen }
   }
 
+  Process {
+    id: watchProc
+    command: [root.backend, "watch"]
+    running: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        try {
+          var r = JSON.parse(String(line).trim())
+          if (!r || r.ok !== true) return
+          root.lastUsedId = r.id ? String(r.id) : ""
+          root.lastUsedKind = r.kind ? String(r.kind) : ""
+        } catch (e) {
+        }
+      }
+    }
+    onExited: watchRestart.restart()
+  }
+
+  Timer {
+    id: watchRestart
+    interval: 1000
+    onTriggered: if (!watchProc.running) watchProc.running = true
+  }
+
   WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.hasTouchpad ? "\u{F07F8}" : "\u{F037D}"
+    text: root.iconGlyph
     tooltipText: strings.t("tooltip")
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.refresh()
