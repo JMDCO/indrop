@@ -1,0 +1,580 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// InDrop: a pointer icon in the bar that opens a card of per-device pointer
+// settings. Device discovery and every write go through bin/indrop, which
+// treats device names as data and applies changes with `hyprctl eval`.
+// Idle cost: nothing runs until the card is opened; while it is open the
+// device list is rescanned every few seconds so hotplugged (USB or
+// Bluetooth) pointers appear and disappear.
+BarWidget {
+  id: root
+  moduleName: "mickjay.indrop"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  readonly property string backend: decodeURIComponent(Qt.resolvedUrl("bin/indrop").toString().replace(/^file:\/\//, ""))
+
+  property bool popupOpen: false
+  property var devices: []
+  property bool persisting: true
+  property bool loaded: false
+  property string errorText: ""
+  property bool showKeyboardPointers: false
+  property var expanded: ({})
+  property bool dragging: false
+
+  // Latest wanted value per "deviceId|key"; one backend call runs at a time
+  // and the newest value wins, so a dragged slider never queues up stale work.
+  property var pending: ({})
+  property var pendingOrder: []
+
+  readonly property var pointerDevices: devices.filter(function(d) { return d.role === "pointer" })
+  readonly property var keyboardPointers: devices.filter(function(d) { return d.role !== "pointer" })
+  readonly property bool hasTouchpad: pointerDevices.some(function(d) { return d.kind === "touchpad" })
+
+  function close() { popupOpen = false }
+
+  function refresh() {
+    if (!listProc.running) listProc.running = true
+  }
+
+  function isExpanded(d, index) {
+    if (expanded[d.id] !== undefined) return expanded[d.id]
+    return index === 0
+  }
+
+  function toggleExpanded(d, index) {
+    var e = Object.assign({}, expanded)
+    e[d.id] = !isExpanded(d, index)
+    expanded = e
+  }
+
+  function localSet(devId, key, value) {
+    var list = devices.slice()
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === devId) {
+        var d = Object.assign({}, list[i])
+        d.values = Object.assign({}, d.values)
+        d.values[key] = value
+        list[i] = d
+      }
+    }
+    devices = list
+  }
+
+  function setValue(devId, key, value) {
+    // While a slider is held, the slider itself shows the value; rebuilding
+    // the device list mid-drag would recreate the slider under the pointer.
+    if (!dragging) localSet(devId, key, value)
+    var tag = devId + "|" + key
+    var p = Object.assign({}, pending)
+    p[tag] = { op: "set", id: devId, key: key, value: String(value) }
+    pending = p
+    if (pendingOrder.indexOf(tag) < 0) pendingOrder = pendingOrder.concat([tag])
+    pump()
+  }
+
+  function resetKeys(devId, keys) {
+    var tag = devId + "|reset|" + keys
+    var p = Object.assign({}, pending)
+    p[tag] = { op: "reset", id: devId, key: keys }
+    pending = p
+    if (pendingOrder.indexOf(tag) < 0) pendingOrder = pendingOrder.concat([tag])
+    pump()
+  }
+
+  function pump() {
+    if (actionProc.running || pendingOrder.length === 0) return
+    var tag = pendingOrder[0]
+    pendingOrder = pendingOrder.slice(1)
+    var job = pending[tag]
+    var p = Object.assign({}, pending)
+    delete p[tag]
+    pending = p
+    if (!job) { pump(); return }
+    if (job.op === "set") actionProc.command = [backend, "set", job.id, job.key, job.value]
+    else if (job.key) actionProc.command = [backend, "reset", job.id, job.key]
+    else actionProc.command = [backend, "reset", job.id]
+    actionProc.needsRefresh = job.op === "reset"
+    actionProc.running = true
+  }
+
+  function installLoader() {
+    actionProc.command = [backend, "install-hypr"]
+    actionProc.needsRefresh = true
+    actionProc.running = true
+  }
+
+  function kindLabel(d) {
+    var k = strings.t("kind." + d.kind)
+    var bus = d.bus === "bluetooth" ? strings.t("bus.bluetooth") : (d.bus === "usb" ? strings.t("bus.usb") : "")
+    return bus ? strings.t("kindBus").arg(k).arg(bus) : k
+  }
+
+  function capsLabel(d) {
+    var c = d.caps || {}
+    var parts = []
+    if (d.kind === "touchpad") {
+      if (c.fingers) parts.push(strings.t("caps.fingers").arg(c.fingers))
+      parts.push(c.clickpad ? strings.t("caps.clickpad") : strings.t("caps.buttons").arg(c.buttonCount))
+    } else {
+      var wheels = []
+      if (c.verticalWheel) wheels.push(strings.t("caps.vwheel"))
+      if (c.horizontalWheel) wheels.push(strings.t("caps.hwheel"))
+      if (wheels.length) parts.push(wheels.join(" + ") + (c.hiResWheel ? " " + strings.t("caps.hires") : ""))
+      parts.push(strings.t("caps.buttons").arg(c.buttonCount))
+      var side = (c.buttons || []).filter(function(b) { return b === "side" || b === "extra" })
+      if (side.length) parts.push(strings.t("caps.backForward"))
+      if (c.keyboardInterface && d.role === "pointer") parts.push(strings.t("caps.macroKeys"))
+    }
+    return parts.join(" · ")
+  }
+
+  function speedLabel(v) {
+    var n = Number(v) || 0
+    return (n > 0 ? "+" : "") + Commons.I18n.formatNumber(n, 2)
+  }
+
+  function onBackendError(text) {
+    try {
+      var r = JSON.parse(text)
+      if (r && r.ok === false) errorText = String(r.error || "error").slice(0, 200)
+      else errorText = ""
+    } catch (e) {
+      errorText = ""
+    }
+  }
+
+  Process {
+    id: listProc
+    command: [root.backend, "list"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.dragging || actionProc.running || root.pendingOrder.length > 0) return
+        try {
+          var r = JSON.parse(text)
+          if (!r.ok) { root.errorText = String(r.error || "").slice(0, 200); return }
+          root.devices = (r.devices || []).slice(0, 32)
+          root.persisting = !!r.persisting
+          root.loaded = true
+        } catch (e) {
+          root.errorText = strings.t("error.backend")
+        }
+      }
+    }
+  }
+
+  Process {
+    id: actionProc
+    property bool needsRefresh: false
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.onBackendError(text) }
+    onExited: {
+      if (needsRefresh || root.pendingOrder.length === 0) Qt.callLater(root.refresh)
+      Qt.callLater(root.pump)
+    }
+  }
+
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.popupOpen
+    onTriggered: root.refresh()
+  }
+
+  onPopupOpenChanged: if (popupOpen) refresh()
+  // One scan at startup so the bar icon can show a trackpad when one is attached.
+  Component.onCompleted: refresh()
+
+  // omarchy-shell mickjay.indrop toggle | open | close
+  IpcHandler {
+    target: "mickjay.indrop"
+    function open(): void { root.popupOpen = true }
+    function close(): void { root.popupOpen = false }
+    function toggle(): void { root.popupOpen = !root.popupOpen }
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.hasTouchpad ? "\u{F07F8}" : "\u{F037D}"
+    tooltipText: strings.t("tooltip")
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) root.refresh()
+      root.popupOpen = !root.popupOpen
+    }
+  }
+
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+  }
+
+  component Dim: Text {
+    textFormat: Text.PlainText
+    color: Qt.darker(Commons.Color.popups.text, 1.5)
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+    wrapMode: Text.WordWrap
+  }
+
+  component SwitchRow: Item {
+    id: sw
+    property string label: ""
+    property bool checked: false
+    signal toggled()
+    width: parent ? parent.width : 0
+    implicitHeight: Math.max(swLabel.implicitHeight, swTrack.implicitHeight)
+    Label {
+      id: swLabel
+      text: sw.label
+      anchors.left: parent.left
+      anchors.right: swTrack.left
+      anchors.verticalCenter: parent.verticalCenter
+    }
+    ToggleSwitch {
+      id: swTrack
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      checked: sw.checked
+      cursorPad: Style.space(3)
+      onToggled: sw.toggled()
+    }
+  }
+
+  component SliderRow: Column {
+    id: sr
+    property string label: ""
+    property string valueText: ""
+    property real value: 0
+    property real minimum: 0
+    property real maximum: 1
+    property real step: 0.05
+    property bool big: false
+    signal moved(real v)
+    signal released(real v)
+    width: parent ? parent.width : 0
+    spacing: Style.space(2)
+    Item {
+      width: parent.width
+      implicitHeight: srLabel.implicitHeight
+      Label {
+        id: srLabel
+        text: sr.label
+        font.bold: sr.big
+        font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+        anchors.left: parent.left
+      }
+      Label {
+        text: sr.valueText
+        anchors.right: parent.right
+        font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
+      }
+    }
+    PanelSlider {
+      width: parent.width
+      bar: root.bar
+      value: sr.value
+      minimum: sr.minimum
+      maximum: sr.maximum
+      step: sr.step
+      tickCount: sr.big ? 9 : 0
+      onDraggingChanged: root.dragging = dragging
+      onMoved: function(v) { sr.moved(v) }
+      onReleased: function(v) { sr.released(v) }
+    }
+  }
+
+  component ChoiceRow: Column {
+    id: cr
+    property string label: ""
+    property var options: []
+    property string value: ""
+    signal picked(string v)
+    width: parent ? parent.width : 0
+    spacing: Style.space(4)
+    Label { text: cr.label; width: parent.width }
+    ButtonGroup {
+      options: cr.options
+      value: cr.value
+      fontSize: Style.font.caption
+      spacing: Style.space(4)
+      focusable: false
+      onChanged: function(v) { cr.picked(v) }
+    }
+  }
+
+  component DeviceCard: Column {
+    id: card
+    required property var modelData
+    readonly property var dev: modelData
+    required property int index
+    readonly property var v: dev.values || {}
+    readonly property bool open: root.isExpanded(dev, index)
+    function has(key) { return (dev.settings || []).indexOf(key) >= 0 }
+    width: parent ? parent.width : 0
+    spacing: Style.space(8)
+
+    PanelSeparator { width: parent.width; visible: card.index > 0 }
+
+    Item {
+      width: parent.width
+      implicitHeight: headCol.implicitHeight
+      Column {
+        id: headCol
+        anchors.left: parent.left
+        anchors.right: chevron.left
+        spacing: Style.space(1)
+        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
+        Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
+      }
+      Label {
+        id: chevron
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.open ? "\u{F0143}" : "\u{F0140}"
+      }
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.toggleExpanded(card.dev, card.index)
+      }
+    }
+
+    // Pointer speed first: the reason most people open this.
+    SliderRow {
+      big: true
+      label: strings.t("setting.sensitivity")
+      value: Number(card.v.sensitivity) || 0
+      valueText: root.speedLabel(card.v.sensitivity)
+      minimum: -1
+      maximum: 1
+      step: 0.05
+      onMoved: function(x) { root.setValue(card.dev.id, "sensitivity", Math.round(x * 100) / 100) }
+      onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", Math.round(x * 100) / 100) }
+    }
+
+    Column {
+      width: parent.width
+      spacing: Style.space(8)
+      visible: card.open
+
+      ChoiceRow {
+        visible: card.has("accel_profile")
+        label: strings.t("setting.accel_profile")
+        value: card.v.accel_profile || "default"
+        options: [
+          { value: "default", label: strings.t("accel.default") },
+          { value: "adaptive", label: strings.t("accel.adaptive") },
+          { value: "flat", label: strings.t("accel.flat") }
+        ]
+        onPicked: function(x) {
+          if (x === "default") root.resetKeys(card.dev.id, "accel_profile")
+          else root.setValue(card.dev.id, "accel_profile", x)
+        }
+      }
+
+      SliderRow {
+        visible: card.has("scroll_factor")
+        label: strings.t("setting.scroll_factor")
+        value: Number(card.v.scroll_factor) || 1
+        valueText: "×" + Commons.I18n.formatNumber(Number(card.v.scroll_factor) || 1, 2)
+        minimum: 0.1
+        maximum: 3
+        step: 0.05
+        onReleased: function(x) { root.setValue(card.dev.id, "scroll_factor", Math.round(x * 100) / 100) }
+      }
+
+      SwitchRow {
+        visible: card.has("natural_scroll")
+        label: strings.t("setting.natural_scroll")
+        checked: !!card.v.natural_scroll
+        onToggled: root.setValue(card.dev.id, "natural_scroll", !card.v.natural_scroll)
+      }
+      SwitchRow {
+        visible: card.has("tap_to_click")
+        label: strings.t("setting.tap_to_click")
+        checked: !!card.v.tap_to_click
+        onToggled: root.setValue(card.dev.id, "tap_to_click", !card.v.tap_to_click)
+      }
+      SwitchRow {
+        visible: card.has("tap_and_drag")
+        label: strings.t("setting.tap_and_drag")
+        checked: !!card.v.tap_and_drag
+        onToggled: root.setValue(card.dev.id, "tap_and_drag", !card.v.tap_and_drag)
+      }
+      SwitchRow {
+        visible: card.has("clickfinger_behavior")
+        label: strings.t("setting.clickfinger_behavior")
+        checked: !!card.v.clickfinger_behavior
+        onToggled: root.setValue(card.dev.id, "clickfinger_behavior", !card.v.clickfinger_behavior)
+      }
+      SwitchRow {
+        visible: card.has("disable_while_typing")
+        label: strings.t("setting.disable_while_typing")
+        checked: !!card.v.disable_while_typing
+        onToggled: root.setValue(card.dev.id, "disable_while_typing", !card.v.disable_while_typing)
+      }
+      SwitchRow {
+        visible: card.has("middle_button_emulation")
+        label: strings.t("setting.middle_button_emulation")
+        checked: !!card.v.middle_button_emulation
+        onToggled: root.setValue(card.dev.id, "middle_button_emulation", !card.v.middle_button_emulation)
+      }
+      SwitchRow {
+        visible: card.has("left_handed")
+        label: strings.t("setting.left_handed")
+        checked: !!card.v.left_handed
+        onToggled: root.setValue(card.dev.id, "left_handed", !card.v.left_handed)
+      }
+
+      ChoiceRow {
+        visible: card.has("drag_lock")
+        label: strings.t("setting.drag_lock")
+        value: String(card.v.drag_lock || 0)
+        options: [
+          { value: "0", label: strings.t("dragLock.off") },
+          { value: "1", label: strings.t("dragLock.timeout") },
+          { value: "2", label: strings.t("dragLock.sticky") }
+        ]
+        onPicked: function(x) { root.setValue(card.dev.id, "drag_lock", Number(x)) }
+      }
+
+      ChoiceRow {
+        visible: card.has("scroll_button")
+        label: strings.t("setting.scroll_button")
+        value: card.v.scroll_method === "on_button_down" && card.v.scroll_button ? String(card.v.scroll_button) : "off"
+        options: [{ value: "off", label: strings.t("scrollButton.off") }].concat((card.dev.scrollButtons || []).map(function(b) {
+          return { value: String(b.code), label: strings.t("button." + b.label.toLowerCase().replace(/ /g, "")) }
+        }))
+        onPicked: function(x) {
+          if (x === "off") root.resetKeys(card.dev.id, "scroll_method,scroll_button")
+          else { root.setValue(card.dev.id, "scroll_method", "on_button_down"); root.setValue(card.dev.id, "scroll_button", Number(x)) }
+        }
+      }
+
+      Dim {
+        width: parent.width
+        visible: card.dev.kind !== "touchpad" && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
+        text: strings.t("note.remap")
+      }
+
+      Button {
+        visible: (card.dev.overridden || []).length > 0
+        text: strings.t("action.reset")
+        fontSize: Style.font.caption
+        onClicked: root.resetKeys(card.dev.id, "")
+      }
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(360))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight, Style.space(720))
+
+    Flickable {
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: column.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: !root.dragging
+
+      Column {
+        id: column
+        width: parent.width
+        spacing: Style.space(10)
+
+        Item {
+          width: parent.width
+          implicitHeight: titleText.implicitHeight
+          Label {
+            id: titleText
+            text: strings.t("title")
+            font.bold: true
+            font.pixelSize: Style.font.subtitle
+            anchors.left: parent.left
+          }
+          Dim {
+            anchors.right: parent.right
+            anchors.verticalCenter: titleText.verticalCenter
+            text: strings.t("subtitle")
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: root.loaded && !root.persisting
+          Dim { width: parent.width; text: strings.t("persist.missing") }
+          Button {
+            text: strings.t("persist.enable")
+            fontSize: Style.font.caption
+            onClicked: root.installLoader()
+          }
+        }
+
+        Dim {
+          width: parent.width
+          visible: root.errorText !== ""
+          text: strings.t("error.prefix").arg(root.errorText)
+          color: Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
+        }
+
+        Dim {
+          width: parent.width
+          visible: !root.loaded
+          text: strings.t("loading")
+        }
+
+        Dim {
+          width: parent.width
+          visible: root.loaded && root.pointerDevices.length === 0
+          text: strings.t("empty")
+        }
+
+        Repeater {
+          model: root.pointerDevices
+          delegate: DeviceCard {}
+        }
+
+        Item {
+          width: parent.width
+          implicitHeight: kbToggle.implicitHeight
+          visible: root.keyboardPointers.length > 0
+          Dim {
+            id: kbToggle
+            width: parent.width
+            text: (root.showKeyboardPointers ? "\u{F0143} " : "\u{F0140} ") + strings.tn("keyboardPointers", root.keyboardPointers.length).arg(root.keyboardPointers.length)
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.showKeyboardPointers = !root.showKeyboardPointers
+          }
+        }
+
+        Repeater {
+          model: root.showKeyboardPointers ? root.keyboardPointers : []
+          delegate: DeviceCard {}
+        }
+      }
+    }
+  }
+}

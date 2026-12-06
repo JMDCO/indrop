@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "mickjay.indrop",
+  "name": "InDrop",
+  "version": "0.1.0",
+  "author": "Mick Jay",
+  "license": "MIT",
+  "description": "Input Dropdown: a bar menu for your mice, trackpads, trackpoints and trackballs. Pointer speed, acceleration, scrolling, tap-to-click and more per device, applied live and saved.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "InDrop",
+    "description": "Per-device pointer settings: speed, acceleration, scrolling, tapping",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

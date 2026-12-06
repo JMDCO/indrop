@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""InDrop backend: find pointer devices, read and apply Hyprland per-device input settings.
+
+Commands (all print one JSON object on stdout):
+  indrop list                      Pointer devices, their capabilities and current settings
+  indrop set <device-id> <key> <value>   Apply live (hyprctl eval) and save to the data file
+  indrop reset <device-id> [key,key]  Drop InDrop overrides for a device (or some keys) and reload Hyprland
+  indrop status                    Whether the Hyprland loader is installed
+  indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
+
+Device names come from USB/Bluetooth descriptors. They are treated as data:
+they are never interpolated into shell commands, and are escaped as Lua strings
+(control characters rejected) before reaching `hyprctl eval`.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+HYPR_DIR = os.path.join(CONFIG_HOME, "hypr")
+DATA_FILE = os.path.join(HYPR_DIR, "indrop.devices")
+LOADER_DEST = os.path.join(HYPR_DIR, "indrop.lua")
+HYPRLAND_LUA = os.path.join(HYPR_DIR, "hyprland.lua")
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+LOADER_SRC = os.path.join(PLUGIN_DIR, "hypr", "indrop.lua")
+REQUIRE_LINE = 'require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-device pointer settings'
+
+# Keys InDrop may write. Must match the whitelist in hypr/indrop.lua.
+KEYS = {
+    "sensitivity": ("float", -1.0, 1.0),
+    "accel_profile": ("enum", ["adaptive", "flat"]),
+    "natural_scroll": ("bool",),
+    "scroll_factor": ("float", 0.05, 5.0),
+    "left_handed": ("bool",),
+    "tap_to_click": ("bool",),
+    "clickfinger_behavior": ("bool",),
+    "disable_while_typing": ("bool",),
+    "drag_lock": ("int", 0, 2),
+    "tap_and_drag": ("bool",),
+    "middle_button_emulation": ("bool",),
+    "scroll_method": ("enum", ["2fg", "edge", "on_button_down", "no_scroll"]),
+    "scroll_button": ("int", 0, 0x2FF),
+    "scroll_button_lock": ("bool",),
+}
+
+# Global option each per-device key falls back to, by device kind.
+def global_option(key, kind):
+    touch_keys = {"natural_scroll", "scroll_factor", "tap_to_click", "clickfinger_behavior",
+                  "disable_while_typing", "drag_lock", "tap_and_drag", "middle_button_emulation"}
+    if kind == "touchpad" and key in touch_keys:
+        return "input:touchpad:" + key
+    return "input:" + key
+
+BTN_NAMES = {0x110: "left", 0x111: "right", 0x112: "middle", 0x113: "side", 0x114: "extra",
+             0x115: "forward", 0x116: "back", 0x117: "task"}
+BTN_LABELS = {"left": "Left", "right": "Right", "middle": "Middle",
+              "side": "Back", "extra": "Forward", "forward": "Extra 1",
+              "back": "Extra 2", "task": "Task"}
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI, REL_HWHEEL_HI = 0, 1, 6, 8, 11, 12
+POINTER_HINT = re.compile(r"mouse|trackball|track ?pad|touch ?pad|trackpoint|pointing|pointer|stick|nub", re.I)
+
+
+def run(cmd, timeout=3):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def bitmap(text):
+    """Parse a sysfs capability bitmap (space-separated hex words, most significant first)."""
+    words = text.split()
+    bits = set()
+    wordbits = 64 if sys.maxsize > 2**32 else 32
+    for i, w in enumerate(reversed(words)):
+        try:
+            v = int(w, 16)
+        except ValueError:
+            continue
+        b = 0
+        while v:
+            if v & 1:
+                bits.add(i * wordbits + b)
+            v >>= 1
+            b += 1
+    return bits
+
+
+def udev_props(sysdev):
+    code, out, _ = run(["udevadm", "info", "-q", "property", "-p", sysdev])
+    props = {}
+    if code == 0:
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v
+    return props
+
+
+def internal_name(name):
+    """Hyprland's device name: spaces and newlines become '-', lowercased."""
+    return name.replace(" ", "-").replace("\n", "-").lower()
+
+
+def scan_evdev():
+    nodes = []
+    base = "/sys/class/input"
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return nodes
+    for e in entries:
+        if not e.startswith("event"):
+            continue
+        sysdev = os.path.join(base, e)
+        dev = os.path.join(sysdev, "device")
+        name = read(os.path.join(dev, "name"))
+        props = udev_props(sysdev)
+        rel = bitmap(read(os.path.join(dev, "capabilities", "rel")))
+        keys = bitmap(read(os.path.join(dev, "capabilities", "key")))
+        try:
+            inprops = int(read(os.path.join(dev, "properties"), "0"), 16)
+        except ValueError:
+            inprops = 0
+        path = props.get("ID_PATH", "")
+        m = re.search(r":1\.(\d+)$", path)
+        nodes.append({
+            "event": e,
+            "name": name,
+            "internal": internal_name(name),
+            "props": props,
+            "rel": rel,
+            "keys": keys,
+            "buttonpad": bool(inprops & 0x4),
+            "iface": int(m.group(1)) if m else 0,
+            "group": props.get("LIBINPUT_DEVICE_GROUP") or (props.get("ID_BUS", "") + ":" + read(os.path.join(dev, "phys"))),
+        })
+    return nodes
+
+
+def node_kind(n):
+    p = n["props"]
+    if p.get("ID_INPUT_TOUCHPAD") == "1":
+        return "touchpad"
+    if p.get("ID_INPUT_POINTINGSTICK") == "1":
+        return "trackpoint"
+    if p.get("ID_INPUT_TRACKBALL") == "1":
+        return "trackball"
+    if p.get("ID_INPUT_MOUSE") == "1":
+        return "mouse"
+    return ""
+
+
+def hypr_devices():
+    code, out, _ = run(["hyprctl", "devices", "-j"])
+    if code != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def hypr_option(opt):
+    code, out, _ = run(["hyprctl", "getoption", opt, "-j"])
+    if code != 0:
+        return None
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    for t in ("bool", "int", "float", "str"):
+        if t in d:
+            v = d[t]
+            if t == "str" and v == "[[EMPTY]]":
+                v = ""
+            return v
+    return None
+
+
+def load_data():
+    data = {}
+    try:
+        with open(DATA_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 3:
+                    continue
+                name, key, value = parts
+                if key in KEYS:
+                    data.setdefault(name, {})[key] = value
+    except OSError:
+        pass
+    return data
+
+
+def save_data(data):
+    os.makedirs(HYPR_DIR, exist_ok=True)
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# InDrop per-device pointer settings: device<TAB>key<TAB>value.\n")
+        f.write("# Plain data, read by indrop.lua. Edit with the InDrop bar widget.\n")
+        for name in sorted(data):
+            for key in sorted(data[name]):
+                f.write(f"{name}\t{key}\t{data[name][key]}\n")
+    os.replace(tmp, DATA_FILE)
+
+
+def coerce(key, raw):
+    spec = KEYS.get(key)
+    if not spec:
+        raise ValueError(f"unknown setting {key}")
+    t = spec[0]
+    if t == "bool":
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("expected true/false")
+    if t == "float":
+        v = float(raw)
+        if not (spec[1] <= v <= spec[2]):
+            raise ValueError(f"{key} must be between {spec[1]} and {spec[2]}")
+        return round(v, 3)
+    if t == "int":
+        v = int(raw)
+        if not (spec[1] <= v <= spec[2]):
+            raise ValueError(f"{key} must be between {spec[1]} and {spec[2]}")
+        return v
+    if t == "enum":
+        if raw not in spec[1]:
+            raise ValueError(f"{key} must be one of {', '.join(spec[1])}")
+        return raw
+    raise ValueError("bad spec")
+
+
+def to_text(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return str(v)
+
+
+def lua_string(s):
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise ValueError("device name has control characters")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lua_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    return lua_string(str(v))
+
+
+def apply_live(name, key, value):
+    expr = f"hl.device({{ name = {lua_string(name)}, {key} = {lua_value(value)} }})"
+    code, out, err = run(["hyprctl", "eval", expr])
+    text = (out + err).strip()
+    if code != 0 or not text.startswith("ok"):
+        raise RuntimeError(text or "hyprctl eval failed")
+
+
+def build_devices():
+    nodes = scan_evdev()
+    hd = hypr_devices()
+    hypr_mice = [m.get("name", "") for m in (hd or {}).get("mice", [])]
+    by_internal = {}
+    for n in nodes:
+        by_internal.setdefault(n["internal"], []).append(n)
+
+    # Map Hyprland pointer names to evdev nodes. Hyprland appends -1, -2 ... to duplicate names.
+    names_for_node = {}
+    for hn in hypr_mice:
+        cands = by_internal.get(hn)
+        if not cands:
+            m = re.match(r"^(.*)-(\d+)$", hn)
+            if m:
+                cands = by_internal.get(m.group(1))
+        for n in cands or []:
+            names_for_node.setdefault(n["event"], set()).add(hn)
+
+    groups = {}
+    for n in nodes:
+        groups.setdefault(n["group"], []).append(n)
+
+    devices = []
+    for gid, members in groups.items():
+        pointers = [n for n in members if node_kind(n)]
+        if not pointers:
+            continue
+        kinds = {node_kind(n) for n in pointers}
+        kind = next(k for k in ("touchpad", "trackpoint", "trackball", "mouse") if k in kinds)
+        main = sorted([n for n in pointers if node_kind(n) == kind], key=lambda n: n["iface"])[0]
+        p = main["props"]
+        has_keyboard = any(n["props"].get("ID_INPUT_KEYBOARD") == "1" for n in members)
+        product = (p.get("ID_MODEL_FROM_DATABASE") or "").strip()
+        # Shortest member name is usually the bare product name ("Keychron C2 Pro 8K").
+        base_name = min((n["name"] for n in members if n["name"]), key=len, default=main["name"])
+        first_iface = sorted(members, key=lambda n: n["iface"])[0]
+        role = "pointer"
+        if kind == "mouse" and has_keyboard:
+            if POINTER_HINT.search(base_name) or POINTER_HINT.search(product) or node_kind(first_iface) == "mouse":
+                role = "pointer"  # e.g. MMO mice whose macro keys use a keyboard interface
+            else:
+                role = "keyboard-pointer"  # a keyboard's mouse-keys interface
+        hnames = set()
+        for n in pointers:
+            hnames |= names_for_node.get(n["event"], set())
+        hnames = sorted(hnames)
+        if not hnames:
+            continue  # libinput/Hyprland doesn't treat it as a pointer
+
+        rel = set().union(*(n["rel"] for n in pointers))
+        keys = set().union(*(n["keys"] for n in pointers))
+        buttons = [BTN_NAMES[c] for c in sorted(BTN_NAMES) if c in keys]
+        extra_buttons = [c for c in range(0x118, 0x120) if c in keys] + [c for c in range(0x100, 0x10a) if c in keys]
+        caps = {
+            "verticalWheel": REL_WHEEL in rel,
+            "horizontalWheel": REL_HWHEEL in rel,
+            "hiResWheel": REL_WHEEL_HI in rel or REL_HWHEEL_HI in rel,
+            "buttons": buttons,
+            "buttonCount": len(buttons) + len(extra_buttons),
+            "clickpad": kind == "touchpad" and any(n["buttonpad"] for n in pointers),
+            "keyboardInterface": has_keyboard,
+            "bus": p.get("ID_BUS", ""),
+            "fingers": 5 if 0x148 in keys else (4 if 0x14f in keys else (3 if 0x14e in keys else (2 if 0x14d in keys else 0))),
+        }
+        scroll_buttons = [{"code": c, "label": BTN_LABELS.get(BTN_NAMES[c], BTN_NAMES[c])}
+                          for c in (0x112, 0x113, 0x114, 0x115, 0x116) if c in keys]
+
+        settings = ["sensitivity", "accel_profile", "natural_scroll", "scroll_factor", "left_handed"]
+        if kind == "touchpad":
+            settings += ["tap_to_click", "tap_and_drag", "drag_lock", "disable_while_typing"]
+            settings += ["clickfinger_behavior"] if caps["clickpad"] else ["middle_button_emulation"]
+        else:
+            if "middle" not in buttons:
+                settings += ["middle_button_emulation"]
+            if scroll_buttons:
+                settings += ["scroll_method", "scroll_button", "scroll_button_lock"]
+
+        devices.append({
+            "id": gid,
+            "name": base_name,
+            "product": product,
+            "kind": kind,
+            "role": role,
+            "bus": caps["bus"],
+            "hyprNames": hnames,
+            "caps": caps,
+            "scrollButtons": scroll_buttons,
+            "settings": settings,
+        })
+    order = {"touchpad": 0, "trackpoint": 1, "trackball": 2, "mouse": 3}
+    devices.sort(key=lambda d: (d["role"] != "pointer", order[d["kind"]], d["name"].lower()))
+    return devices, hd is not None
+
+
+def with_values(devices):
+    data = load_data()
+    cache = {}
+    for d in devices:
+        values, overridden = {}, []
+        for key in d["settings"]:
+            v = None
+            for hn in d["hyprNames"]:
+                if key in data.get(hn, {}):
+                    try:
+                        v = coerce(key, data[hn][key])
+                        overridden.append(key)
+                    except ValueError:
+                        v = None
+                    break
+            if v is None:
+                opt = global_option(key, d["kind"])
+                if opt not in cache:
+                    cache[opt] = hypr_option(opt)
+                v = cache[opt]
+                if key == "accel_profile" and not v:
+                    v = ""  # libinput default (adaptive for most devices)
+            values[key] = v
+        d["values"] = values
+        d["overridden"] = overridden
+    return devices
+
+
+def loader_installed():
+    try:
+        with open(HYPRLAND_LUA, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return os.path.exists(LOADER_DEST) and "hypr.indrop" in text
+
+
+def find_device(devid):
+    devices, _ = build_devices()
+    for d in devices:
+        if d["id"] == devid:
+            return d
+    raise ValueError("device not found (unplugged?)")
+
+
+def cmd_list():
+    devices, hypr_ok = build_devices()
+    return {"ok": True, "hyprland": hypr_ok, "persisting": loader_installed(),
+            "dataFile": DATA_FILE, "devices": with_values(devices)}
+
+
+def cmd_set(devid, key, raw):
+    d = find_device(devid)
+    if key not in d["settings"]:
+        raise ValueError(f"{key} does not apply to this device")
+    value = coerce(key, raw)
+    for hn in d["hyprNames"]:
+        apply_live(hn, key, value)
+    data = load_data()
+    for hn in d["hyprNames"]:
+        data.setdefault(hn, {})[key] = to_text(value)
+    save_data(data)
+    return {"ok": True, "applied": {key: value}, "names": d["hyprNames"], "persisting": loader_installed()}
+
+
+def cmd_reset(devid, key=None):
+    d = find_device(devid)
+    data = load_data()
+    for hn in d["hyprNames"]:
+        if hn in data:
+            if key:
+                for k in key.split(","):
+                    data[hn].pop(k, None)
+            else:
+                data[hn] = {}
+            if not data[hn]:
+                del data[hn]
+    save_data(data)
+    # Per-device values set at runtime can only be cleared by re-reading the config.
+    run(["hyprctl", "reload"])
+    _, errs, _ = run(["hyprctl", "configerrors"])
+    return {"ok": True, "reloaded": True, "configErrors": errs.strip()}
+
+
+def cmd_install_hypr():
+    if not os.path.exists(LOADER_SRC):
+        raise RuntimeError("loader missing from plugin folder")
+    if not os.path.exists(HYPRLAND_LUA):
+        raise RuntimeError(f"{HYPRLAND_LUA} not found")
+    stamp = str(int(time.time()))
+    backups = []
+    if os.path.exists(LOADER_DEST):
+        shutil.copy2(LOADER_DEST, LOADER_DEST + ".bak." + stamp)
+        backups.append(LOADER_DEST + ".bak." + stamp)
+    shutil.copy2(LOADER_SRC, LOADER_DEST)
+    with open(HYPRLAND_LUA, encoding="utf-8") as f:
+        text = f.read()
+    if "hypr.indrop" not in text:
+        shutil.copy2(HYPRLAND_LUA, HYPRLAND_LUA + ".bak." + stamp)
+        backups.append(HYPRLAND_LUA + ".bak." + stamp)
+        lines = text.split("\n")
+        # After the user's input overrides so per-device values win; else append.
+        idx = next((i for i, l in enumerate(lines) if re.match(r'^\s*require\("hypr\.input"\)', l)), None)
+        if idx is None:
+            lines.append(REQUIRE_LINE)
+        else:
+            lines.insert(idx + 1, REQUIRE_LINE)
+        with open(HYPRLAND_LUA, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    run(["hyprctl", "reload"])
+    _, errs, _ = run(["hyprctl", "configerrors"])
+    return {"ok": True, "loader": LOADER_DEST, "backups": backups, "configErrors": errs.strip()}
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "list":
+            res = cmd_list()
+        elif cmd == "set" and len(args) == 3:
+            res = cmd_set(*args)
+        elif cmd == "reset" and len(args) in (1, 2):
+            res = cmd_reset(*args)
+        elif cmd == "status":
+            res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
+        elif cmd == "install-hypr":
+            res = cmd_install_hypr()
+        else:
+            print(__doc__)
+            return 2
+    except Exception as e:  # report every failure as JSON for the widget
+        res = {"ok": False, "error": str(e)}
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
