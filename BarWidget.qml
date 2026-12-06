@@ -315,6 +315,10 @@ BarWidget {
       var span = Math.max(0.0001, sr.maximum - sr.minimum)
       return Math.max(0, Math.min(1, (sr.origin - sr.minimum) / span))
     }
+    // Fraction of track width. Both sliders use this same positional zone
+    // so the log-scale scroll slider feels like the linear pointer slider.
+    property real snapZone: 0.03
+    readonly property bool atDefault: Math.abs((Number(sr.displayNum) || 0) - sr.origin) < 0.005
 
     function formatValue(v) {
       var n = Math.round((Number(v) || 0) * 100) / 100
@@ -328,6 +332,20 @@ BarWidget {
     function fromSlider(v) {
       if (!sr.logarithmic) return v
       return Math.exp(v)
+    }
+
+    function sliderFrac(v) {
+      var lo = sr.toSlider(sr.minimum)
+      var hi = sr.toSlider(sr.maximum)
+      return (v - lo) / Math.max(0.0001, hi - lo)
+    }
+
+    // Snap a dragged slider position to the default when it is close in
+    // track space. Typed values must not go through this.
+    function snapDrag(sliderValue) {
+      if (sr.originInRange && Math.abs(sr.sliderFrac(sliderValue) - sr.originFrac) <= sr.snapZone)
+        return sr.snap(sr.origin)
+      return sr.snap(sr.fromSlider(sliderValue))
     }
 
     function parseValue(s) {
@@ -422,8 +440,10 @@ BarWidget {
           anchors.verticalCenter: parent.verticalCenter
           visible: !sr.editing
           text: sr.valueText
+          color: sr.atDefault ? Commons.Color.accent : Commons.Color.popups.text
           font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
-          font.bold: sr.big
+          font.bold: sr.big || sr.atDefault
+          Behavior on color { ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
         }
 
         MouseArea {
@@ -474,12 +494,12 @@ BarWidget {
         tickCount: sr.tickCount
         onDraggingChanged: root.dragging = dragging
         onMoved: function(v) {
-          var shown = sr.snap(sr.fromSlider(v))
+          var shown = sr.snapDrag(v)
           sr.displayNum = shown
           sr.moved(shown)
         }
         onReleased: function(v) {
-          var shown = sr.snap(sr.fromSlider(v))
+          var shown = sr.snapDrag(v)
           sr.displayNum = shown
           sr.released(shown)
         }
@@ -490,7 +510,7 @@ BarWidget {
       Item {
         id: originMark
         visible: sr.originInRange
-        width: Math.max(2, Style.space(2))
+        width: Math.max(2, Style.space(sr.atDefault ? 3 : 2))
         height: slider.knobSize + Style.space(12)
         anchors.verticalCenter: slider.verticalCenter
         x: {
@@ -500,13 +520,15 @@ BarWidget {
           return pad + frac * (slider.width - slider.knobSize) - width / 2
         }
         readonly property real cap: Math.max(Style.space(6), (height - slider.knobSize) / 2 - 1)
+        Behavior on width { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
         Rectangle {
           width: parent.width
           height: originMark.cap
           anchors.top: parent.top
           radius: 1
           color: Commons.Color.accent
-          opacity: 0.9
+          opacity: sr.atDefault ? 1 : 0.9
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
         }
         Rectangle {
           width: parent.width
@@ -514,7 +536,8 @@ BarWidget {
           anchors.bottom: parent.bottom
           radius: 1
           color: Commons.Color.accent
-          opacity: 0.9
+          opacity: sr.atDefault ? 1 : 0.9
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
         }
       }
 
