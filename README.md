@@ -4,7 +4,7 @@ A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devic
 
 The bar icon is a single generic pointer (the same Nerd Font `md-cursor_default` glyph the bar already uses), no matter which devices are plugged in.
 
-The plugin id is `jmdco.indrop`. The intended public repository is https://github.com/JMDCO/indrop (not published yet).
+The plugin id is `jmdco.indrop`. The public repository is https://github.com/JMDCO/indrop.
 
 ## What it shows
 
