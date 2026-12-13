@@ -205,6 +205,67 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
+# Bluetooth SIG company ids that a maker uses in place of its USB vendor id.
+BT_VENDOR_ALIASES = {"004C": "05AC"}  # Apple
+
+
+def hw_key(vendor, pid):
+    vendor = BT_VENDOR_ALIASES.get(vendor.upper(), vendor.upper())
+    return f"{vendor}:{pid.upper()}"
+
+
+def update_links(devices):
+    """Remember every Hyprland name seen per hardware id, so a mouse that shows a
+    different name over USB and Bluetooth shares one set of settings."""
+    state = load_state()
+    links = state.get("links", {})
+    changed = False
+    for d in devices:
+        k = d.get("hwKey")
+        if not k:
+            continue
+        names = set(links.get(k, []))
+        if not set(d["hyprNames"]) <= names:
+            links[k] = sorted(names | set(d["hyprNames"]))
+            changed = True
+        d["linkedNames"] = [n for n in links.get(k, []) if n not in d["hyprNames"]]
+    if changed:
+        state["links"] = links
+        save_state(state)
+    return devices
+
+
+def sync_links(devices):
+    """Copy settings saved under a linked name onto this connection's names and apply them."""
+    data = load_data()
+    changed = False
+    for d in devices:
+        linked = d.get("linkedNames") or []
+        if not linked:
+            continue
+        own = {}
+        for hn in d["hyprNames"]:
+            for k, v in data.get(hn, {}).items():
+                own.setdefault(k, v)
+        for ln in linked:
+            for k, v in data.get(ln, {}).items():
+                if k in own or k not in d["settings"]:
+                    continue
+                own[k] = v
+                try:
+                    value = coerce(k, v)
+                    for hn in d["hyprNames"]:
+                        apply_live(hn, k, value)
+                except (ValueError, RuntimeError):
+                    continue
+                for hn in d["hyprNames"]:
+                    data.setdefault(hn, {})[k] = v
+                changed = True
+    if changed:
+        save_data(data)
+    return devices
+
+
 def parse_solaar(text):
     """Battery per Logitech product id from `solaar show` output."""
     blocks, cur = [], []
@@ -568,10 +629,13 @@ def build_devices():
                 battery = {"percent": b["percent"], "level": b["level"], "charging": b["charging"]}
                 break
         hid_ids = [m for n in members for m in HID_ID.findall(n["real"])]
+        own_ids = HID_ID.findall(main["real"])  # deepest is the device itself, not its receiver
+        key_id = own_ids[-1] if own_ids else None
         if p.get("ID_BUS") == "bluetooth":
             ids, pct = bluez_info(read(os.path.join(main["real"], "uniq")))
             if ids:
                 hid_ids.append(ids)
+                key_id = ids
             if pct is not None and (battery is None or battery["percent"] is None):
                 battery = dict(battery or {"level": "", "charging": False}, percent=pct, source="bluez")
         vendors = [v for v, _ in hid_ids if v != "0000"] + [p.get("ID_VENDOR_ID", "").upper()]
@@ -598,6 +662,7 @@ def build_devices():
             "role": role,
             "bus": caps["bus"],
             "hyprNames": hnames,
+            "hwKey": hw_key(*key_id) if key_id and key_id[0] != "0000" else "",
             "caps": caps,
             "scrollButtons": scroll_buttons,
             "settings": settings,
@@ -647,6 +712,7 @@ def loader_installed():
 
 def find_device(devid):
     devices, _ = build_devices()
+    update_links(devices)
     for d in devices:
         if d["id"] == devid:
             return d
@@ -657,6 +723,7 @@ def find_device(devid):
 
 def cmd_list():
     devices, hypr_ok = build_devices()
+    sync_links(update_links(devices))
     return {"ok": True, "hyprland": hypr_ok, "persisting": loader_installed(),
             "dataFile": DATA_FILE, "devices": with_values(devices),
             "logitech": any(d["logitech"] for d in devices),
@@ -672,7 +739,7 @@ def cmd_set(devid, key, raw):
     for hn in d["hyprNames"]:
         apply_live(hn, key, value)
     data = load_data()
-    for hn in d["hyprNames"]:
+    for hn in d["hyprNames"] + d.get("linkedNames", []):
         data.setdefault(hn, {})[key] = to_text(value)
     save_data(data)
     return {"ok": True, "applied": {key: value}, "names": d["hyprNames"], "persisting": loader_installed()}
@@ -681,7 +748,7 @@ def cmd_set(devid, key, raw):
 def cmd_reset(devid, key=None):
     d = find_device(devid)
     data = load_data()
-    for hn in d["hyprNames"]:
+    for hn in d["hyprNames"] + d.get("linkedNames", []):
         if hn in data:
             if key:
                 for k in key.split(","):
