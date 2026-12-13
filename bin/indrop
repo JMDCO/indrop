@@ -302,6 +302,19 @@ def bluez_info(mac):
     return (v.group(1).upper(), v.group(2).upper()) if v else None, (min(100, int(b.group(1))) if b else None)
 
 
+def display_name(name, logitech, bluetooth):
+    """Tidy a descriptor name for display: "Keychron Keychron C2" -> "Keychron C2",
+    "MX Master 3S M Mouse" (Bluetooth, Logitech) -> "Logitech MX Master 3S M"."""
+    w = name.split()
+    while len(w) > 2 and w[0].lower() == w[1].lower():
+        w.pop(0)
+    if bluetooth and len(w) > 2 and w[-1].lower() == "mouse":
+        w.pop()
+    if logitech and w and not any(x.lower() in ("logitech", "logi") for x in w):
+        w.insert(0, "Logitech")
+    return " ".join(w) or name
+
+
 HID_NESTED = re.compile(r"/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/")
 
 
@@ -543,7 +556,7 @@ def build_devices():
             "logitech": logitech,
             "battery": battery,
             "asleep": receiver and battery is None,
-            "name": base_name,
+            "name": display_name(base_name, logitech, p.get("ID_BUS") == "bluetooth"),
             "product": product,
             "kind": kind,
             "role": role,
