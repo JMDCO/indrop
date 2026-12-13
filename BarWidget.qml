@@ -33,6 +33,7 @@ BarWidget {
   property var expanded: ({})
   property bool dragging: false
   property bool editing: false
+  property int skippedRefreshes: 0
 
   // Latest wanted value per "deviceId|key"; one backend call runs at a time
   // and the newest value wins, so a dragged slider never queues up stale work.
@@ -224,7 +225,11 @@ BarWidget {
   function onBackendError(text) {
     try {
       var r = JSON.parse(text)
-      if (r && r.ok === false) errorText = String(r.error || "error").slice(0, 200)
+      if (r && r.ok === false) {
+        errorText = String(r.error || "error").slice(0, 200)
+        // The device list is probably stale (device swapped or unplugged): reload it now.
+        Qt.callLater(refresh)
+      }
       else errorText = ""
     } catch (e) {
       errorText = ""
@@ -237,11 +242,19 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (root.dragging || root.editing || actionProc.running || root.pendingOrder.length > 0) return
+        if (root.dragging || root.editing || actionProc.running || root.pendingOrder.length > 0) {
+          // A slider or field destroyed mid-drag (device unplugged) can leave these stuck,
+          // which would freeze the device list. Give up waiting after ~15 s.
+          if (++root.skippedRefreshes < 5) return
+          root.dragging = false
+          root.editing = false
+        }
+        root.skippedRefreshes = 0
         try {
           var r = JSON.parse(text)
           if (!r.ok) { root.errorText = String(r.error || "").slice(0, 200); return }
           root.devices = (r.devices || []).slice(0, 32)
+          root.errorText = ""
           root.persisting = !!r.persisting
           root.logitech = !!r.logitech
           root.solaarInstalled = !!r.solaar
@@ -288,7 +301,7 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
-  onPopupOpenChanged: if (popupOpen) refresh()
+  onPopupOpenChanged: if (popupOpen) { dragging = false; editing = false; skippedRefreshes = 0; refresh() }
 
   // omarchy-shell jmdco.indrop toggle | open | close
   IpcHandler {
