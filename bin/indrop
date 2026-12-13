@@ -157,7 +157,10 @@ def scan_evdev():
             "keys": keys,
             "buttonpad": bool(inprops & 0x4),
             "iface": int(m.group(1)) if m else 0,
-            "group": props.get("LIBINPUT_DEVICE_GROUP") or (props.get("ID_BUS", "") + ":" + read(os.path.join(dev, "phys"))),
+            # Bluetooth devices share the adapter's address in phys (and so in libinput's group);
+            # add the device's own address so two paired mice don't merge into one.
+            "group": (props.get("LIBINPUT_DEVICE_GROUP") or (props.get("ID_BUS", "") + ":" + read(os.path.join(dev, "phys"))))
+                     + (("/" + read(os.path.join(dev, "uniq")).lower()) if props.get("ID_BUS") == "bluetooth" and read(os.path.join(dev, "uniq")) else ""),
         })
     return nodes
 
