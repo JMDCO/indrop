@@ -60,14 +60,13 @@
   "kind.keyboardPointer": "Keyboard mouse function",
   "keyboardPointer.tooltip": "%1 (mouse function built into the keyboard)",
   "keyboardPointer.note": "This is the hidden mouse function built into your keyboard (mouse keys or a pointer layer), not a separate mouse. Its settings only affect pointer moves made from the keyboard.",
-  "battery": "Battery %1",
-  "battery.charging": "Battery %1, charging",
-  "battery.level.full": "full",
-  "battery.level.high": "high",
+  "battery.level.full": "Full",
+  "battery.level.high": "High",
   "battery.level.normal": "OK",
-  "battery.level.low": "low",
-  "battery.level.critical": "critical",
+  "battery.level.low": "Low",
+  "battery.level.critical": "Critical",
   "battery.level.unknown": "",
   "tab.asleep": "%1 (off)",
-  "asleep.note": "Only the receiver is connected right now, so the mouse is off or asleep. Your settings are saved and apply as soon as it wakes up."
+  "asleep.note": "Only the receiver is connected right now, so the mouse is off or asleep. Your settings are saved and apply as soon as it wakes up.",
+  "battery.off": "Off"
 }

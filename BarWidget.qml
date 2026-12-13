@@ -137,6 +137,30 @@ BarWidget {
     return bus ? strings.t("kindBus").arg(k).arg(bus) : k
   }
 
+  // Battery for the header: icon + short text, or "Off" for a sleeping receiver mouse.
+  function batteryText(d) {
+    if (d.asleep) return strings.t("battery.off")
+    var b = d.battery
+    if (!b) return ""
+    if (b.percent !== null && b.percent !== undefined) return b.percent + "%"
+    return b.level ? strings.t("battery.level." + b.level.toLowerCase()) : ""
+  }
+  function batteryIcon(d) {
+    if (d.asleep) return "\u{F0091}"
+    var b = d.battery
+    if (!b) return ""
+    if (b.charging) return "\u{F0084}"
+    var pct = b.percent
+    if (pct === null || pct === undefined) {
+      var lv = { full: 100, high: 80, normal: 50, low: 20, critical: 5 }[String(b.level).toLowerCase()]
+      pct = lv === undefined ? -1 : lv
+    }
+    if (pct < 0) return "\u{F0091}"
+    if (pct >= 95) return "\u{F0079}"
+    var steps = ["\u{F007A}", "\u{F007B}", "\u{F007C}", "\u{F007D}", "\u{F007E}", "\u{F007F}", "\u{F0080}", "\u{F0081}", "\u{F0082}"]
+    return steps[Math.max(0, Math.min(8, Math.floor(pct / 10) - 1 < 0 ? 0 : Math.floor(pct / 10) - 1))]
+  }
+
   function capsLabel(d) {
     var c = d.caps || {}
     var parts = []
@@ -152,11 +176,6 @@ BarWidget {
       var side = (c.buttons || []).filter(function(b) { return b === "side" || b === "extra" })
       if (side.length) parts.push(strings.t("caps.backForward"))
       if (c.keyboardInterface && d.role === "pointer") parts.push(strings.t("caps.macroKeys"))
-    }
-    var b = d.battery
-    if (b) {
-      var lvl = b.percent !== null && b.percent !== undefined ? b.percent + "%" : (b.level ? strings.t("battery.level." + b.level.toLowerCase()) : "")
-      if (lvl) parts.push(strings.t(b.charging ? "battery.charging" : "battery").arg(lvl))
     }
     return parts.join(" · ")
   }
@@ -655,17 +674,33 @@ BarWidget {
       Column {
         id: headCol
         anchors.left: parent.left
-        anchors.right: chevron.left
+        anchors.right: batteryBox.left
+        anchors.rightMargin: Style.space(8)
         spacing: Style.space(1)
         Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
         Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
       }
-      Label {
-        id: chevron
+      Row {
+        id: batteryBox
         anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: ""
-        visible: false
+        anchors.top: parent.top
+        spacing: Style.space(4)
+        visible: root.batteryText(card.dev) !== ""
+        width: visible ? implicitWidth : 0
+        readonly property bool low: !!card.dev.battery && ((card.dev.battery.percent !== null && card.dev.battery.percent !== undefined && card.dev.battery.percent <= 20) || /^(low|critical)$/i.test(card.dev.battery.level || ""))
+        Label {
+          text: root.batteryIcon(card.dev)
+          font.pixelSize: Style.font.subtitle
+          color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
+          anchors.verticalCenter: parent.verticalCenter
+        }
+        Label {
+          text: root.batteryText(card.dev)
+          font.bold: true
+          font.pixelSize: Style.font.subtitle
+          color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
+          anchors.verticalCenter: parent.verticalCenter
+        }
       }
     }
 
