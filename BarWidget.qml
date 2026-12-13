@@ -27,6 +27,7 @@ BarWidget {
   property bool logitech: false
   property bool solaarInstalled: true
   property bool solaarDismissed: false
+  property bool showKeyboardPointers: false
   property bool loaded: false
   property string errorText: ""
   property bool showKeyboardPointers: false
@@ -42,7 +43,8 @@ BarWidget {
   readonly property var pointerDevices: devices.filter(function(d) { return d.role === "pointer" })
   readonly property var keyboardPointers: devices.filter(function(d) { return d.role !== "pointer" })
   // One tab per device: regular pointers first, keyboard pointers last.
-  readonly property var tabDevices: pointerDevices.concat(keyboardPointers)
+  // Keyboard mouse functions are hidden unless the user opts in from the bottom of the panel.
+  readonly property var tabDevices: pointerDevices.concat(showKeyboardPointers ? keyboardPointers : [])
   property string selectedId: ""
   readonly property var currentDevice: {
     for (var i = 0; i < tabDevices.length; i++)
@@ -245,6 +247,7 @@ BarWidget {
           root.logitech = !!r.logitech
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
+          root.showKeyboardPointers = !!r.showKeyboardPointers
           root.loaded = true
         } catch (e) {
           root.errorText = strings.t("error.backend")
@@ -261,6 +264,11 @@ BarWidget {
   function solaarAction(cmd) {
     if (cmd === "solaar-dismiss") solaarDismissed = true
     solaarProc.command = [backend, cmd]
+    solaarProc.running = true
+  }
+  function setKeyboardPointers(show) {
+    showKeyboardPointers = show
+    solaarProc.command = [backend, "keyboard-pointers", show ? "show" : "hide"]
     solaarProc.running = true
   }
 
@@ -1009,6 +1017,14 @@ BarWidget {
           tooltipText: strings.t("solaar.tooltip")
           fontSize: Style.font.caption
           onClicked: root.solaarAction("solaar-install")
+        }
+
+        Button {
+          visible: root.loaded && root.keyboardPointers.length > 0
+          text: strings.t(root.showKeyboardPointers ? "kbToggle.hide" : "kbToggle.show")
+          tooltipText: strings.t("kbToggle.tooltip")
+          fontSize: Style.font.caption
+          onClicked: root.setKeyboardPointers(!root.showKeyboardPointers)
         }
       }
     }

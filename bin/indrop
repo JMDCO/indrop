@@ -8,6 +8,7 @@ Commands (all print one JSON object on stdout):
   indrop status                    Whether the Hyprland loader is installed
   indrop solaar-install            Open a terminal that installs Solaar (asks for the password there)
   indrop solaar-dismiss            Remember that the Solaar prompt was declined
+  indrop keyboard-pointers show|hide  Show or hide keyboards' built-in mouse functions (hidden by default)
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
@@ -344,6 +345,15 @@ def cmd_solaar_install():
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "launched": True}
+
+
+def cmd_keyboard_pointers(mode):
+    if mode not in ("show", "hide"):
+        raise ValueError("expected show or hide")
+    state = load_state()
+    state["showKeyboardPointers"] = mode == "show"
+    save_state(state)
+    return {"ok": True, "showKeyboardPointers": mode == "show"}
 
 
 def cmd_solaar_dismiss():
@@ -728,7 +738,8 @@ def cmd_list():
             "dataFile": DATA_FILE, "devices": with_values(devices),
             "logitech": any(d["logitech"] for d in devices),
             "solaar": bool(shutil.which("solaar")),
-            "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed"))}
+            "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed")),
+            "showKeyboardPointers": bool(load_state().get("showKeyboardPointers"))}
 
 
 def cmd_set(devid, key, raw):
@@ -810,6 +821,8 @@ def main(argv):
             res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
         elif cmd == "solaar-install":
             res = cmd_solaar_install()
+        elif cmd == "keyboard-pointers":
+            res = cmd_keyboard_pointers(*args)
         elif cmd == "solaar-dismiss":
             res = cmd_solaar_dismiss()
         elif cmd == "solaar-refresh":
