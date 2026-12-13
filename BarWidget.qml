@@ -56,7 +56,7 @@ BarWidget {
     if (w.length > 2) w.shift()
     return w.join(" ")
   }
-  readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: tabLabel(d), tooltip: d.name } })
+  readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: tabLabel(d), icon: d.role === "pointer" ? "" : "\u{F030C}", tooltip: d.role === "pointer" ? d.name : strings.t("keyboardPointer.tooltip").arg(d.name) } })
 
   function close() { popupOpen = false }
 
@@ -132,7 +132,7 @@ BarWidget {
   }
 
   function kindLabel(d) {
-    var k = strings.t("kind." + d.kind)
+    var k = d.role === "pointer" ? strings.t("kind." + d.kind) : strings.t("kind.keyboardPointer")
     var bus = d.bus === "bluetooth" ? strings.t("bus.bluetooth") : (d.bus === "usb" ? strings.t("bus.usb") : "")
     return bus ? strings.t("kindBus").arg(k).arg(bus) : k
   }
@@ -662,6 +662,12 @@ BarWidget {
         text: ""
         visible: false
       }
+    }
+
+    Dim {
+      width: parent.width
+      visible: card.dev.role !== "pointer"
+      text: strings.t("keyboardPointer.note")
     }
 
     // Pointer speed first: the reason most people open this.
