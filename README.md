@@ -28,7 +28,7 @@ require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-dev
 
 `require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
 
-To remove it later: `omarchy plugin remove jmdco.indrop`.
+To remove it later: `omarchy plugin remove jmdco.indrop`. Your saved per-device settings stay in effect after that, because `~/.config/hypr/indrop.lua` and `indrop.devices` are left behind. To remove them too, delete the `hypr.indrop` line from `hyprland.lua`, delete `~/.config/hypr/indrop.lua` and `~/.config/hypr/indrop.devices`, and run `hyprctl reload`. The panel's own state lives in `~/.local/state/indrop` and `~/.cache/indrop`.
 
 ## Why
 
@@ -88,9 +88,9 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 
 - Won't set DPI. That stays with the mouse or its maker's software.
 - Doesn't remap buttons or wheels yet. That's planned for v2.0 (see [Roadmap](#roadmap)). Until then, use Hyprland binds, a remapper, or the mouse's onboard profiles.
-- Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own file.
+- Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own files (`~/.config/hypr/indrop.lua` and `indrop.devices`).
 - Won't run in the background. Nothing runs while the dropdown is closed.
-- Won't phone home. No telemetry. The only network use is the optional Solaar install, and only if you say yes.
+- Won't phone home. No telemetry. The only network use is the optional Solaar install, which goes through Omarchy's package installer and happens only if you say yes.
 
 ## How it works
 
@@ -110,15 +110,14 @@ bin/indrop status
 bin/indrop keyboard-pointers show|hide
 ```
 
-IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
+To open the panel from a keyboard shortcut, bind `omarchy-shell jmdco.indrop toggle` (also `open` and `close`).
 
-## Limitations (beta)
+## Limitations
 
-- **No button or wheel remapping yet** (planned for v2.0, see [Roadmap](#roadmap)). Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
+- **Button and wheel remapping** isn't in InDrop yet (planned for v2.0). Extra buttons and wheels are detected and shown, and Hyprland can already bind some of them (`mouse:275` = back, `mouse:276` = forward). Fuller remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
 - Two identical devices plugged in at once share one set of settings (Hyprland names them by product name).
 - Devices that use a different product id or name on each connection (many 2.4 GHz plus Bluetooth or cable mice) keep separate settings per connection.
 - A Bluetooth trackpad or mouse may show a slightly different name than over USB (Apple's trackpad is "Magic Trackpad" over Bluetooth and "Magic Trackpad 2" over USB). That's the name the device reports.
-- No DPI control. Set DPI on the mouse or with its maker's software.
 - Scroll speed is stored as Hyprland's real `scroll_factor` (your system default times the multiplier on the slider). ×1.00 means “leave my default”. Chromium and Electron apps often show less of a change because they rescale Wayland touchpad axis events. Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
@@ -126,7 +125,7 @@ IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
 ## Roadmap
 
 - **v1.0** ships after the public beta, once outside testers have tried it on more hardware and the bugs they find are fixed. [Testing reports](https://github.com/JMDCO/indrop/issues) help get it there sooner.
-- **v2.0** is planned to add button and wheel remapping and keybinds: assigning extra buttons, a second wheel or other mouse functions to actions, right from the panel.
+- **v2.0** is planned to add button and wheel remapping: binding extra buttons, a second wheel or other mouse functions to keys and actions, right from the panel. How it does that, and whether any part needs to run in the background, will be decided then, and [What it won't do](#what-it-wont-do) will be updated to match.
 - **Later idea:** optionally ask the system's local AI agent for a friendly name for odd devices. It would stay optional and work offline.
 
 Plans can change, and nothing here has a date yet.
