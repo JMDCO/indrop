@@ -305,7 +305,12 @@ def bluez_info(mac):
     return (v.group(1).upper(), v.group(2).upper()) if v else None, (min(100, int(b.group(1))) if b else None)
 
 
-def display_name(name, logitech, bluetooth):
+BRANDS = {"046D": "Logitech", "1532": "Razer", "05AC": "Apple", "3434": "Keychron", "045E": "Microsoft",
+          "1B1C": "Corsair", "1038": "SteelSeries", "047D": "Kensington", "0951": "HyperX", "03F0": "HP",
+          "413C": "Dell", "17EF": "Lenovo", "0B05": "ASUS", "056E": "Elecom", "258A": "Glorious", "056A": "Wacom"}
+
+
+def display_name(name, vendor, bluetooth):
     """Tidy a descriptor name for display: "Keychron Keychron C2" -> "Keychron C2",
     "MX Master 3S M Mouse" (Bluetooth, Logitech) -> "Logitech MX Master 3S M"."""
     w = name.split()
@@ -313,8 +318,9 @@ def display_name(name, logitech, bluetooth):
         w.pop(0)
     if bluetooth and len(w) > 2 and w[-1].lower() == "mouse":
         w.pop()
-    if logitech and w and not any(x.lower() in ("logitech", "logi") for x in w):
-        w.insert(0, "Logitech")
+    brand = BRANDS.get(vendor or "")
+    if brand and w and not any(x.lower().rstrip(".") in (brand.lower(), "logi", brand.lower() + " inc") for x in w):
+        w.insert(0, brand)
     return " ".join(w) or name
 
 
@@ -544,7 +550,9 @@ def build_devices():
                 hid_ids.append(ids)
             if pct is not None and (battery is None or battery["percent"] is None):
                 battery = dict(battery or {"level": "", "charging": False}, percent=pct, source="bluez")
-        logitech = (p.get("ID_VENDOR_ID", "").upper() == LOGITECH) or any(v == LOGITECH for v, _ in hid_ids)
+        vendors = [v for v, _ in hid_ids if v != "0000"] + [p.get("ID_VENDOR_ID", "").upper()]
+        vendor = next((v for v in vendors if v and v != "0000"), "")
+        logitech = LOGITECH in vendors
         if logitech and (battery is not None or not receiver) and (battery is None or battery["percent"] is None):
             if solaar is None:
                 solaar = solaar_batteries()
@@ -559,7 +567,7 @@ def build_devices():
             "logitech": logitech,
             "battery": battery,
             "asleep": receiver and battery is None,
-            "name": display_name(base_name, logitech, p.get("ID_BUS") == "bluetooth"),
+            "name": display_name(base_name, vendor, p.get("ID_BUS") == "bluetooth"),
             "product": product,
             "kind": kind,
             "role": role,
