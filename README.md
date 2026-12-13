@@ -113,7 +113,7 @@ IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
 
 ## Limitations (beta)
 
-- **No button or wheel remapping yet.** Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
+- **No button or wheel remapping yet** (planned for v2.0, see [Roadmap](#roadmap)). Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
 - Two identical devices plugged in at once share one set of settings (Hyprland names them by product name).
 - Devices that use a different product id or name on each connection (many 2.4 GHz plus Bluetooth or cable mice) keep separate settings per connection.
 - A Bluetooth trackpad or mouse may show a slightly different name than over USB (Apple's trackpad is "Magic Trackpad" over Bluetooth and "Magic Trackpad 2" over USB). That's the name the device reports.
@@ -121,7 +121,14 @@ IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
 - Scroll speed is stored as Hyprland's real `scroll_factor` (your system default times the multiplier on the slider). ×1.00 means “leave my default”. Chromium and Electron apps often show less of a change because they rescale Wayland touchpad axis events. Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
-- Planned: optionally ask the system's local AI agent for a friendly name for odd devices (must stay optional and offline-safe).
+
+## Roadmap
+
+- **v1.0** ships after the public beta, once outside testers have tried it on more hardware and the bugs they find are fixed. [Testing reports](https://github.com/JMDCO/indrop/issues) help get it there sooner.
+- **v2.0** is planned to add button and wheel remapping and keybinds: assigning extra buttons, a second wheel or other mouse functions to actions, right from the panel.
+- **Later idea:** optionally ask the system's local AI agent for a friendly name for odd devices. It would stay optional and work offline.
+
+Plans can change, and nothing here has a date yet.
 
 ## License
 
