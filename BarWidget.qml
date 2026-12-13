@@ -493,6 +493,9 @@ BarWidget {
         onDraggingChanged: root.dragging = dragging
         onMoved: function(v) {
           var shown = sr.snapDrag(v)
+          // Pull the knob onto the default mark too, so the snap is felt,
+          // not just shown in the number.
+          slider.liveValue = sr.toSlider(shown)
           sr.displayNum = shown
           sr.moved(shown)
         }
