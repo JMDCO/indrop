@@ -140,6 +140,7 @@ def scan_evdev():
         m = re.search(r":1\.(\d+)$", path)
         nodes.append({
             "event": e,
+            "real": os.path.realpath(dev),
             "name": name,
             "internal": internal_name(name),
             "props": props,
@@ -150,6 +151,33 @@ def scan_evdev():
             "group": props.get("LIBINPUT_DEVICE_GROUP") or (props.get("ID_BUS", "") + ":" + read(os.path.join(dev, "phys"))),
         })
     return nodes
+
+
+def power_supplies():
+    """Battery entries keyed by the HID device folder they belong to."""
+    out = []
+    base = "/sys/class/power_supply"
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return out
+    for e in entries:
+        d = os.path.join(base, e)
+        if read(os.path.join(d, "scope")).lower() != "device" and not e.startswith(("hidpp", "hid-")):
+            continue
+        real = os.path.realpath(d)
+        owner = real.rsplit("/power_supply/", 1)[0]
+        cap = read(os.path.join(d, "capacity"))
+        out.append({
+            "owner": owner,
+            "percent": int(cap) if cap.isdigit() else None,
+            "level": read(os.path.join(d, "capacity_level")),
+            "charging": read(os.path.join(d, "status")) == "Charging",
+        })
+    return out
+
+
+HID_NESTED = re.compile(r"/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/")
 
 
 def node_kind(n):
@@ -302,6 +330,7 @@ def build_devices():
     for n in nodes:
         groups.setdefault(n["group"], []).append(n)
 
+    batteries = power_supplies()
     devices = []
     for gid, members in groups.items():
         pointers = [n for n in members if node_kind(n)]
@@ -357,8 +386,20 @@ def build_devices():
             if scroll_buttons:
                 settings += ["scroll_method", "scroll_button", "scroll_button_lock"]
 
+        # Wireless receivers (e.g. Logitech Lightspeed/Unifying) nest the mouse's HID device
+        # under the receiver's. The receiver stays listed when the mouse is off, but the
+        # battery entry only exists while the mouse is awake and paired.
+        receiver = any(HID_NESTED.search(n["real"] + "/") for n in members)
+        battery = None
+        for b in batteries:
+            if any(n["real"].startswith(b["owner"] + "/") for n in members):
+                battery = {"percent": b["percent"], "level": b["level"], "charging": b["charging"]}
+                break
         devices.append({
             "id": gid,
+            "receiver": receiver,
+            "battery": battery,
+            "asleep": receiver and battery is None,
             "name": base_name,
             "product": product,
             "kind": kind,

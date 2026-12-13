@@ -59,5 +59,15 @@
   "setting.scroll_factor.hint": "×1.00 is your system default. Chromium and Electron apps may show less of a change than native apps.",
   "kind.keyboardPointer": "Keyboard mouse function",
   "keyboardPointer.tooltip": "%1 (mouse function built into the keyboard)",
-  "keyboardPointer.note": "This is the hidden mouse function built into your keyboard (mouse keys or a pointer layer), not a separate mouse. Its settings only affect pointer moves made from the keyboard."
+  "keyboardPointer.note": "This is the hidden mouse function built into your keyboard (mouse keys or a pointer layer), not a separate mouse. Its settings only affect pointer moves made from the keyboard.",
+  "battery": "Battery %1",
+  "battery.charging": "Battery %1, charging",
+  "battery.level.full": "full",
+  "battery.level.high": "high",
+  "battery.level.normal": "OK",
+  "battery.level.low": "low",
+  "battery.level.critical": "critical",
+  "battery.level.unknown": "",
+  "tab.asleep": "%1 (off)",
+  "asleep.note": "Only the receiver is connected right now, so the mouse is off or asleep. Your settings are saved and apply as soon as it wakes up."
 }

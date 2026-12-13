@@ -56,7 +56,7 @@ BarWidget {
     if (w.length > 2) w.shift()
     return w.join(" ")
   }
-  readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: tabLabel(d), icon: d.role === "pointer" ? "" : "\u{F030C}", tooltip: d.role === "pointer" ? d.name : strings.t("keyboardPointer.tooltip").arg(d.name) } })
+  readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: d.asleep ? strings.t("tab.asleep").arg(tabLabel(d)) : tabLabel(d), icon: d.role === "pointer" ? "" : "\u{F030C}", tooltip: d.role === "pointer" ? d.name : strings.t("keyboardPointer.tooltip").arg(d.name) } })
 
   function close() { popupOpen = false }
 
@@ -152,6 +152,11 @@ BarWidget {
       var side = (c.buttons || []).filter(function(b) { return b === "side" || b === "extra" })
       if (side.length) parts.push(strings.t("caps.backForward"))
       if (c.keyboardInterface && d.role === "pointer") parts.push(strings.t("caps.macroKeys"))
+    }
+    var b = d.battery
+    if (b) {
+      var lvl = b.percent !== null && b.percent !== undefined ? b.percent + "%" : (b.level ? strings.t("battery.level." + b.level.toLowerCase()) : "")
+      if (lvl) parts.push(strings.t(b.charging ? "battery.charging" : "battery").arg(lvl))
     }
     return parts.join(" · ")
   }
@@ -662,6 +667,12 @@ BarWidget {
         text: ""
         visible: false
       }
+    }
+
+    Dim {
+      width: parent.width
+      visible: !!card.dev.asleep
+      text: strings.t("asleep.note")
     }
 
     Dim {
