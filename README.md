@@ -20,7 +20,7 @@ These were tested by hand on Omarchy 4.x during the beta:
 | Logitech MX Anywhere 3 | Mouse | Bluetooth | Battery from BlueZ. Works alongside a second Bluetooth mouse. |
 | Logitech G600 | MMO mouse | USB cable | Side keys use a keyboard interface; still shown as a mouse. |
 | Razer Orochi V2 | Mouse | 2.4 GHz dongle and Bluetooth | The dongle and Bluetooth use different product ids, so each keeps its own settings. |
-| Keychron M5 8K | Mouse | | |
+| Keychron M5 8K (M5-A24) | Mouse | USB cable | |
 | Attack Shark X3 | Mouse | 2.4 GHz dongle and USB cable | Shows the chip maker's name (Xenta Beken). Each connection keeps its own settings. Its Bluetooth mode would not pair with Linux in our test. |
 | Keychron C2 Pro 8K | Keyboard | USB cable | Its built-in mouse function (mouse keys) is hidden by default; see below. |
 
