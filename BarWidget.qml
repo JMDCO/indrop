@@ -27,7 +27,6 @@ BarWidget {
   property bool logitech: false
   property bool solaarInstalled: true
   property bool solaarDismissed: false
-  property bool showKeyboardPointers: false
   property bool loaded: false
   property string errorText: ""
   property bool showKeyboardPointers: false
