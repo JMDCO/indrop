@@ -72,6 +72,7 @@ BTN_LABELS = {"left": "Left", "right": "Right", "middle": "Middle",
               "side": "Back", "extra": "Forward", "forward": "Extra 1",
               "back": "Extra 2", "task": "Task"}
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI, REL_HWHEEL_HI = 0, 1, 6, 8, 11, 12
+KEYBOARD_HINT = re.compile(r"\bkeyboard\b|\bkeeb\b|\bkbd\b", re.I)
 POINTER_HINT = re.compile(r"mouse|trackball|track ?pad|touch ?pad|trackpoint|pointing|pointer|stick|nub", re.I)
 
 
@@ -592,8 +593,10 @@ def build_devices():
         if kind == "mouse" and has_keyboard:
             if POINTER_HINT.search(base_name) or POINTER_HINT.search(product) or node_kind(first_iface) == "mouse":
                 role = "pointer"  # e.g. MMO mice whose macro keys use a keyboard interface
-            else:
+            elif any(KEYBOARD_HINT.search(n["name"] or "") for n in members) or KEYBOARD_HINT.search(product):
                 role = "keyboard-pointer"  # a keyboard's mouse-keys interface
+            # else: unnamed combo (e.g. cheap 2.4G mouse dongles that also expose a keyboard
+            # interface for macro keys): treat as a real pointer so it never gets hidden.
         hnames = set()
         for n in pointers:
             hnames |= names_for_node.get(n["event"], set())
