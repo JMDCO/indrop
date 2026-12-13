@@ -86,7 +86,8 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 
 ## What it won't do
 
-- Won't remap buttons or set DPI. Those stay with the mouse, its maker's software, or a remapper.
+- Won't set DPI. That stays with the mouse or its maker's software.
+- Doesn't remap buttons or wheels yet. That's planned for v2.0 (see [Roadmap](#roadmap)). Until then, use Hyprland binds, a remapper, or the mouse's onboard profiles.
 - Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own file.
 - Won't run in the background. Nothing runs while the dropdown is closed.
 - Won't phone home. No telemetry. The only network use is the optional Solaar install, and only if you say yes.
