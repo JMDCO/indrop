@@ -38,6 +38,25 @@ BarWidget {
 
   readonly property var pointerDevices: devices.filter(function(d) { return d.role === "pointer" })
   readonly property var keyboardPointers: devices.filter(function(d) { return d.role !== "pointer" })
+  // One tab per device: regular pointers first, keyboard pointers last.
+  readonly property var tabDevices: pointerDevices.concat(keyboardPointers)
+  property string selectedId: ""
+  readonly property var currentDevice: {
+    for (var i = 0; i < tabDevices.length; i++)
+      if (tabDevices[i].id === selectedId) return tabDevices[i]
+    return tabDevices.length > 0 ? tabDevices[0] : null
+  }
+  // Short tab label: drop the vendor (first word, or "Name Inc.") so tabs fit.
+  function tabLabel(d) {
+    var n = String(d.name || "").trim()
+    var m = n.match(/^\S+\s+(Inc\.?|Corp\.?|Ltd\.?|Co\.?)\s+(.+)$/)
+    if (m) return m[2]
+    var w = n.split(/\s+/)
+    while (w.length > 2 && w[0] === w[1]) w.shift()
+    if (w.length > 2) w.shift()
+    return w.join(" ")
+  }
+  readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: tabLabel(d), tooltip: d.name } })
 
   function close() { popupOpen = false }
 
@@ -618,7 +637,7 @@ BarWidget {
     readonly property var dev: modelData
     required property int index
     readonly property var v: dev.values || {}
-    readonly property bool open: root.isExpanded(dev, index)
+    readonly property bool open: true
     function has(key) { return (dev.settings || []).indexOf(key) >= 0 }
     width: parent ? parent.width : 0
     spacing: Style.space(8)
@@ -640,12 +659,8 @@ BarWidget {
         id: chevron
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: card.open ? "\u{F0143}" : "\u{F0140}"
-      }
-      MouseArea {
-        anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        onClicked: root.toggleExpanded(card.dev, card.index)
+        text: ""
+        visible: false
       }
     }
 
@@ -845,33 +860,32 @@ BarWidget {
 
         Dim {
           width: parent.width
-          visible: root.loaded && root.pointerDevices.length === 0
+          visible: root.loaded && root.tabDevices.length === 0
           text: strings.t("empty")
         }
 
-        Repeater {
-          model: root.pointerDevices
-          delegate: DeviceCard {}
-        }
-
-        Item {
+        Flickable {
           width: parent.width
-          implicitHeight: kbToggle.implicitHeight
-          visible: root.keyboardPointers.length > 0
-          Dim {
-            id: kbToggle
-            width: parent.width
-            text: (root.showKeyboardPointers ? "\u{F0143} " : "\u{F0140} ") + strings.tn("keyboardPointers", root.keyboardPointers.length).arg(root.keyboardPointers.length)
-          }
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.showKeyboardPointers = !root.showKeyboardPointers
+          height: tabRow.implicitHeight
+          visible: root.tabDevices.length > 1
+          contentWidth: tabRow.implicitWidth
+          contentHeight: height
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.HorizontalFlick
+          ButtonGroup {
+            id: tabRow
+            options: root.tabOptions
+            value: root.currentDevice ? root.currentDevice.id : ""
+            fontSize: Style.font.caption
+            spacing: Style.space(4)
+            focusable: false
+            onChanged: function(v) { root.selectedId = v }
           }
         }
 
         Repeater {
-          model: root.showKeyboardPointers ? root.keyboardPointers : []
+          model: root.currentDevice ? [root.currentDevice] : []
           delegate: DeviceCard {}
         }
       }
