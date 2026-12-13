@@ -1,12 +1,31 @@
-# InDrop (Input Dropdown)
+# InDrop
+
+**Mouse and trackpad settings, right in the Omarchy bar.** Pick a device, drag a slider, done.
 
 > **Public beta (v0.1.28).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `bin/indrop list` helps a lot.
 
 A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
 
-The bar icon is a single generic pointer (the same Nerd Font `md-cursor_default` glyph the bar already uses), no matter which devices are plugged in.
+## Install
 
-The plugin id is `jmdco.indrop`. The public repository is https://github.com/JMDCO/indrop.
+```bash
+omarchy plugin add https://github.com/JMDCO/indrop --enable
+omarchy bar put jmdco.indrop --after omarchy.agents   # or wherever you like it
+```
+
+The first time you open it, InDrop offers **Enable saving**. That copies `hypr/indrop.lua` to `~/.config/hypr/indrop.lua` and adds one line to `~/.config/hypr/hyprland.lua` (after `require("hypr.input")`, with a timestamped backup of the file first):
+
+```lua
+require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-device pointer settings
+```
+
+`require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
+
+To remove it later: `omarchy plugin remove jmdco.indrop`.
+
+## Why
+
+Omarchy sets one pointer speed for everything in `~/.config/hypr/input.lua`. That's fine with one mouse. With a trackpad, a fast gaming mouse and a Bluetooth travel mouse, one speed is wrong for at least two of them, and per-device settings in Hyprland mean looking up device names and editing Lua by hand. InDrop does that for you from the bar, one device at a time.
 
 ## Tested devices
 
@@ -58,20 +77,12 @@ Each slider is a multiplier in × notation, with ×1.00 marked as the default (a
 
 It also shows what the hardware has: vertical and side (horizontal) wheels, hi-res wheels, button count, back/forward buttons, finger count and whether a trackpad is a clickpad.
 
-## Install
+## What it won't do
 
-```bash
-omarchy plugin add https://github.com/JMDCO/indrop --enable
-omarchy bar put jmdco.indrop --after omarchy.agents   # or wherever you like it
-```
-
-The first time you open it, InDrop offers **Enable saving**. That copies `hypr/indrop.lua` to `~/.config/hypr/indrop.lua` and adds one line to `~/.config/hypr/hyprland.lua` (after `require("hypr.input")`, with a timestamped backup of the file first):
-
-```lua
-require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-device pointer settings
-```
-
-`require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
+- Won't remap buttons or set DPI. Those stay with the mouse, its maker's software, or a remapper.
+- Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own file.
+- Won't run in the background. Nothing runs while the dropdown is closed.
+- Won't phone home. No telemetry. The only network use is the optional Solaar install, and only if you say yes.
 
 ## How it works
 
