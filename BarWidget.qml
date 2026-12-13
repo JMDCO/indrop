@@ -767,7 +767,8 @@ BarWidget {
       }
 
       ChoiceRow {
-        visible: card.has("scroll_button")
+        // Only for wheel-less pointers (trackballs and the like).
+        visible: card.has("scroll_button") && !(card.dev.caps && card.dev.caps.verticalWheel)
         label: strings.t("setting.scroll_button")
         value: card.v.scroll_method === "on_button_down" && card.v.scroll_button ? String(card.v.scroll_button) : "off"
         options: [{ value: "off", label: strings.t("scrollButton.off") }].concat((card.dev.scrollButtons || []).map(function(b) {
