@@ -143,7 +143,9 @@ BarWidget {
     var b = d.battery
     if (!b) return ""
     if (b.percent !== null && b.percent !== undefined) return b.percent + "%"
-    return b.level ? strings.t("battery.level." + b.level.toLowerCase()) : ""
+    // Coarse driver levels only: show an estimated percentage.
+    var est = { full: 100, high: 75, normal: 50, low: 20, critical: 5 }[String(b.level).toLowerCase()]
+    return est !== undefined ? "~" + est + "%" : ""
   }
   function batteryIcon(d) {
     if (d.asleep) return "\u{F0091}"
@@ -677,7 +679,8 @@ BarWidget {
         anchors.right: batteryBox.left
         anchors.rightMargin: Style.space(8)
         spacing: Style.space(1)
-        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width; bottomPadding: Style.space(7) }
+        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
+        Item { width: 1; height: Style.space(7) }  // gap between the name line and the description
         Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
       }
       Row {
