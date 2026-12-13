@@ -35,6 +35,28 @@ BarWidget {
   property bool editing: false
   property int skippedRefreshes: 0
 
+  // Inline confirm for the whole-device reset: holds the id of the device
+  // whose "Reset this device to defaults" button was clicked once, or "".
+  property string resetConfirmId: ""
+  readonly property string currentDeviceId: currentDevice ? currentDevice.id : ""
+
+  function armResetConfirm(devId) {
+    resetConfirmId = devId
+    resetConfirmTimer.restart()
+  }
+  function cancelResetConfirm() {
+    resetConfirmTimer.stop()
+    resetConfirmId = ""
+  }
+
+  Timer {
+    id: resetConfirmTimer
+    interval: 5000
+    onTriggered: root.resetConfirmId = ""
+  }
+
+  onCurrentDeviceIdChanged: cancelResetConfirm()
+
   // Latest wanted value per "deviceId|key"; one backend call runs at a time
   // and the newest value wins, so a dragged slider never queues up stale work.
   property var pending: ({})
@@ -320,7 +342,10 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
-  onPopupOpenChanged: if (popupOpen) { dragging = false; editing = false; skippedRefreshes = 0; refresh() }
+  onPopupOpenChanged: {
+    if (popupOpen) { dragging = false; editing = false; skippedRefreshes = 0; refresh() }
+    else cancelResetConfirm()
+  }
 
   // omarchy-shell jmdco.indrop toggle | open | close
   IpcHandler {
@@ -940,10 +965,39 @@ BarWidget {
       }
 
       Button {
-        visible: (card.dev.overridden || []).length > 0
+        visible: (card.dev.overridden || []).length > 0 && root.resetConfirmId !== card.dev.id
         text: strings.t("action.reset")
         fontSize: Style.font.caption
-        onClicked: root.resetKeys(card.dev.id, "")
+        onClicked: root.armResetConfirm(card.dev.id)
+      }
+
+      // First click only asks; Yes runs the reset, Cancel or 5 s of no answer
+      // puts the button back.
+      Row {
+        spacing: Style.space(6)
+        visible: (card.dev.overridden || []).length > 0 && root.resetConfirmId === card.dev.id
+        Label {
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t("reset.confirm")
+        }
+        Button {
+          id: resetYesButton
+          text: strings.t("reset.yes")
+          // Destructive look: the kit's "urgent" color, as ConfirmDialog uses it.
+          foreground: Commons.Color.urgent
+          bordered: true
+          fontSize: Style.font.caption
+          onClicked: {
+            var devId = card.dev.id
+            root.cancelResetConfirm()
+            root.resetKeys(devId, "")
+          }
+        }
+        Button {
+          text: strings.t("reset.cancel")
+          fontSize: Style.font.caption
+          onClicked: root.cancelResetConfirm()
+        }
       }
     }
   }
