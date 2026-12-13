@@ -871,23 +871,27 @@ BarWidget {
           text: strings.t("empty")
         }
 
-        Flickable {
+        // Device tabs wrap onto more lines instead of crowding one row.
+        Flow {
           width: parent.width
-          height: tabRow.implicitHeight
+          spacing: Style.space(4)
           visible: root.tabDevices.length > 1
-          contentWidth: tabRow.implicitWidth
-          contentHeight: height
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-          flickableDirection: Flickable.HorizontalFlick
-          ButtonGroup {
-            id: tabRow
-            options: root.tabOptions
-            value: root.currentDevice ? root.currentDevice.id : ""
-            fontSize: Style.font.caption
-            spacing: Style.space(4)
-            focusable: false
-            onChanged: function(v) { root.selectedId = v }
+          Repeater {
+            model: root.tabOptions
+            delegate: Button {
+              required property var modelData
+              readonly property string selectedValue: root.currentDevice ? root.currentDevice.id : ""
+              text: modelData.label
+              iconText: modelData.icon || ""
+              tooltipText: modelData.tooltip || ""
+              selected: modelData.value === selectedValue
+              bordered: true
+              foreground: Commons.Color.foreground
+              background: Commons.Color.background
+              accent: Commons.Color.accent
+              fontSize: Style.font.caption
+              onClicked: root.selectedId = modelData.value
+            }
           }
         }
 
