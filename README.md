@@ -1,17 +1,42 @@
 # InDrop (Input Dropdown)
 
+> **Public beta (v0.1.28).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `bin/indrop list` helps a lot.
+
 A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
 
 The bar icon is a single generic pointer (the same Nerd Font `md-cursor_default` glyph the bar already uses), no matter which devices are plugged in.
 
 The plugin id is `jmdco.indrop`. The public repository is https://github.com/JMDCO/indrop.
 
+## Tested devices
+
+These were tested by hand on Omarchy 4.x during the beta:
+
+| Device | Type | Connection | Notes |
+|---|---|---|---|
+| Apple Magic Trackpad 2 | Trackpad | USB cable and Bluetooth | Settings are shared between USB and Bluetooth. Battery over Bluetooth. |
+| Logitech G305 | Mouse | Lightspeed receiver | Exact battery percentage with the optional [Solaar](https://github.com/pwr-Solaar/Solaar). |
+| Logitech MX Master 3S for Mac | Mouse | Bluetooth | Battery from BlueZ. |
+| Logitech MX Anywhere 3 | Mouse | Bluetooth | Battery from BlueZ. Works alongside a second Bluetooth mouse. |
+| Logitech G600 | MMO mouse | USB cable | Side keys use a keyboard interface; still shown as a mouse. |
+| Razer Orochi V2 | Mouse | 2.4 GHz dongle and Bluetooth | The dongle and Bluetooth use different product ids, so each keeps its own settings. |
+| Keychron M5 8K | Mouse | | |
+| Attack Shark X3 | Mouse | 2.4 GHz dongle and USB cable | Shows the chip maker's name (Xenta Beken). Each connection keeps its own settings. Its Bluetooth mode would not pair with Linux in our test. |
+| Keychron C2 Pro 8K | Keyboard | USB cable | Its built-in mouse function (mouse keys) is hidden by default; see below. |
+
+If your device isn't listed, it will probably still work. InDrop reads standard Linux input information, not a device list. Reports of devices that work are welcome too.
+
 ## What it shows
 
 InDrop lists **pointer devices only**: mice, trackpads, trackpoints (the ThinkPad nub), trackballs, and pointers built into keyboards. Plain keyboards, power buttons and other input nodes are left out.
 
 - A device that shows up as several input nodes (an Apple Magic Trackpad 2, an MMO mouse whose side keys use a keyboard interface) is grouped into **one entry** by its libinput device group.
-- A keyboard's "mouse keys" interface (many keyboards expose one for macros) is tucked under a collapsed **keyboard pointer interfaces** row instead of being listed as a mouse.
+- Each device gets its own **tab** with its brand, connection (USB or Bluetooth), battery when the device reports one, and only the settings it supports.
+- A keyboard's built-in mouse function (mouse keys) is **hidden by default**. If you've set mouse keys up on your keyboard, use **Show keyboard mouse functions** at the bottom of the panel. The button only appears while such a keyboard is plugged in.
+- Cheap 2.4 GHz mice whose dongle also shows up as a keyboard are still listed as mice.
+- A device that connects over both USB and Bluetooth with the same hardware id (the Magic Trackpad 2, for example) shares one set of settings.
+- **Battery:** Bluetooth devices report through BlueZ. Logitech receiver mice get an exact percentage if [Solaar](https://github.com/pwr-Solaar/Solaar) is installed; InDrop offers to install it once, and you can say no. A receiver mouse that's off or asleep is marked as such.
+- **Mouse DPI** is set on the mouse itself (its DPI button or the maker's software), not by InDrop. Pointer speed in InDrop works on top of whatever DPI the mouse is set to.
 - USB and Bluetooth pointers are picked up when they connect; the list rescans every few seconds while the dropdown is open. Nothing runs while it's closed.
 
 For each device it shows only the settings that apply:
@@ -63,14 +88,18 @@ bin/indrop list                       # JSON: devices, capabilities, current val
 bin/indrop set <device-id> sensitivity 0.3
 bin/indrop reset <device-id> [key,key]
 bin/indrop status
+bin/indrop keyboard-pointers show|hide
 ```
 
 IPC (for keybinds): `omarchy-shell jmdco.indrop toggle|open|close`.
 
-## Limitations (v0.1)
+## Limitations (beta)
 
 - **No button or wheel remapping yet.** Extra buttons and wheels are detected and shown. Hyprland can already bind them (`mouse:275` = back, `mouse:276` = forward). Full remapping (G-keys, a second wheel to volume, …) needs a remapper such as `input-remapper` or `keyd`, or the mouse's own onboard profiles.
 - Two identical devices plugged in at once share one set of settings (Hyprland names them by product name).
+- Devices that use a different product id or name on each connection (many 2.4 GHz plus Bluetooth or cable mice) keep separate settings per connection.
+- A Bluetooth trackpad or mouse may show a slightly different name than over USB (Apple's trackpad is "Magic Trackpad" over Bluetooth and "Magic Trackpad 2" over USB). That's the name the device reports.
+- No DPI control. Set DPI on the mouse or with its maker's software.
 - Scroll speed is stored as Hyprland's real `scroll_factor` (your system default times the multiplier on the slider). ×1.00 means “leave my default”. Chromium and Electron apps often show less of a change because they rescale Wayland touchpad axis events. Omarchy also gives Kitty, Alacritty, foot and Ghostty their own `scroll_touchpad` window rules, which override InDrop's slider in those windows.
 - Gestures (3-finger swipes etc.) are not edited here; they stay in your `input.lua`.
 - English only for now. Translations go in `i18n/<lang>.json`.
