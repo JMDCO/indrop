@@ -68,5 +68,11 @@
   "battery.level.unknown": "",
   "tab.asleep": "%1 (off)",
   "asleep.note": "Only the receiver is connected right now, so the mouse is off or asleep. Your settings are saved and apply as soon as it wakes up.",
-  "battery.off": "Off"
+  "battery.off": "Off",
+  "solaar.title": "Exact battery for Logitech mice",
+  "solaar.why": "Linux only gives InDrop a rough battery level for Logitech devices. Solaar, the open-source Logitech manager for Linux (about 12 MB), lets InDrop show the exact percentage, and later will power Logitech button options. Installing it asks for your password in a terminal.",
+  "solaar.install": "Install Solaar",
+  "solaar.notNow": "Not now",
+  "solaar.later": "Install Solaar for exact Logitech battery",
+  "solaar.tooltip": "Opens a terminal that installs Solaar from the Arch repos"
 }

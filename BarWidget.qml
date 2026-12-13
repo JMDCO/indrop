@@ -24,6 +24,9 @@ BarWidget {
   property bool popupOpen: false
   property var devices: []
   property bool persisting: true
+  property bool logitech: false
+  property bool solaarInstalled: true
+  property bool solaarDismissed: false
   property bool loaded: false
   property string errorText: ""
   property bool showKeyboardPointers: false
@@ -233,12 +236,26 @@ BarWidget {
           if (!r.ok) { root.errorText = String(r.error || "").slice(0, 200); return }
           root.devices = (r.devices || []).slice(0, 32)
           root.persisting = !!r.persisting
+          root.logitech = !!r.logitech
+          root.solaarInstalled = !!r.solaar
+          root.solaarDismissed = !!r.solaarPromptDismissed
           root.loaded = true
         } catch (e) {
           root.errorText = strings.t("error.backend")
         }
       }
     }
+  }
+
+  Process {
+    id: solaarProc
+    onExited: Qt.callLater(root.refresh)
+  }
+
+  function solaarAction(cmd) {
+    if (cmd === "solaar-dismiss") solaarDismissed = true
+    solaarProc.command = [backend, cmd]
+    solaarProc.running = true
   }
 
   Process {
@@ -901,6 +918,30 @@ BarWidget {
           }
         }
 
+        // Optional Solaar: exact Logitech battery now, Logitech button options later.
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: root.loaded && root.logitech && !root.solaarInstalled && !root.solaarDismissed
+          Label { width: parent.width; text: strings.t("solaar.title"); font.bold: true }
+          Dim { width: parent.width; text: strings.t("solaar.why") }
+          Row {
+            spacing: Style.space(6)
+            Button {
+              text: strings.t("solaar.install")
+              tooltipText: strings.t("solaar.tooltip")
+              bordered: true
+              fontSize: Style.font.caption
+              onClicked: root.solaarAction("solaar-install")
+            }
+            Button {
+              text: strings.t("solaar.notNow")
+              fontSize: Style.font.caption
+              onClicked: root.solaarAction("solaar-dismiss")
+            }
+          }
+        }
+
         Dim {
           width: parent.width
           visible: root.errorText !== ""
@@ -947,6 +988,14 @@ BarWidget {
         Repeater {
           model: root.currentDevice ? [root.currentDevice] : []
           delegate: DeviceCard {}
+        }
+
+        Button {
+          visible: root.loaded && root.logitech && !root.solaarInstalled && root.solaarDismissed
+          text: strings.t("solaar.later")
+          tooltipText: strings.t("solaar.tooltip")
+          fontSize: Style.font.caption
+          onClicked: root.solaarAction("solaar-install")
         }
       }
     }

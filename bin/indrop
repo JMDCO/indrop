@@ -6,6 +6,8 @@ Commands (all print one JSON object on stdout):
   indrop set <device-id> <key> <value>   Apply live (hyprctl eval) and save to the data file
   indrop reset <device-id> [key,key]  Drop InDrop overrides for a device (or some keys) and reload Hyprland
   indrop status                    Whether the Hyprland loader is installed
+  indrop solaar-install            Open a terminal that installs Solaar (asks for the password there)
+  indrop solaar-dismiss            Remember that the Solaar prompt was declined
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
@@ -28,6 +30,13 @@ LOADER_DEST = os.path.join(HYPR_DIR, "indrop.lua")
 HYPRLAND_LUA = os.path.join(HYPR_DIR, "hyprland.lua")
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOADER_SRC = os.path.join(PLUGIN_DIR, "hypr", "indrop.lua")
+STATE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "indrop", "state.json")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "indrop")
+SOLAAR_CACHE = os.path.join(CACHE_DIR, "solaar.json")
+SOLAAR_LOCK = os.path.join(CACHE_DIR, "solaar.lock")
+SOLAAR_TTL = 60
+LOGITECH = "046D"
+HID_ID = re.compile(r"/[0-9A-F]{4}:([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]{4}(?=/)")
 REQUIRE_LINE = 'require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-device pointer settings'
 
 # Keys InDrop may write. Must match the whitelist in hypr/indrop.lua.
@@ -175,6 +184,109 @@ def power_supplies():
             "charging": read(os.path.join(d, "status")) == "Charging",
         })
     return out
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def parse_solaar(text):
+    """Battery per Logitech product id from `solaar show` output."""
+    blocks, cur = [], []
+    for line in text.splitlines():
+        if re.match(r"^\S", line) or re.match(r"^\s{1,4}\d+:\s", line):
+            if cur:
+                blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    out = {}
+    for b in blocks:
+        t = "\n".join(b)
+        m = re.search(r"\bWPID\s*:\s*([0-9A-Fa-f]{4})", t) or re.search(r"(?:USB id|Product ID)\s*:\s*046[dD]:([0-9A-Fa-f]{4})", t)
+        bm = re.search(r"Battery:\s*(?:\d+\s*mV,\s*)?(\d{1,3})%([^\n]*)", t)
+        if m and bm:
+            rest = bm.group(2).lower()
+            out[m.group(1).upper()] = {
+                "percent": min(100, int(bm.group(1))),
+                "charging": "recharging" in rest or (" charging" in rest and "discharging" not in rest),
+            }
+    return out
+
+
+def solaar_batteries():
+    """Cached Solaar readings; refreshed in the background so `list` stays fast."""
+    if not shutil.which("solaar"):
+        return {}
+    data, age = {}, None
+    try:
+        age = time.time() - os.path.getmtime(SOLAAR_CACHE)
+        with open(SOLAAR_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if age is None or age > SOLAAR_TTL:
+        try:
+            busy = time.time() - os.path.getmtime(SOLAAR_LOCK) < 30
+        except OSError:
+            busy = False
+        if not busy:
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "solaar-refresh"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    return data if isinstance(data, dict) else {}
+
+
+def cmd_solaar_refresh():
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    open(SOLAAR_LOCK, "w").close()
+    try:
+        r = subprocess.run(["solaar", "show"], capture_output=True, text=True, timeout=25)
+        data = parse_solaar(r.stdout)
+        tmp = SOLAAR_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, SOLAAR_CACHE)
+    finally:
+        try:
+            os.remove(SOLAAR_LOCK)
+        except OSError:
+            pass
+    return {"ok": True, "devices": len(data)}
+
+
+def cmd_solaar_install():
+    if shutil.which("solaar"):
+        return {"ok": True, "installed": True}
+    note = "echo; echo 'If a Logitech receiver is plugged in, unplug it and plug it back in so InDrop can read exact battery levels.'"
+    if shutil.which("omarchy-launch-floating-terminal-with-presentation") and shutil.which("omarchy-pkg-add"):
+        cmd = ["omarchy-launch-floating-terminal-with-presentation", "omarchy-pkg-add solaar && " + note]
+    else:
+        cmd = ["xdg-terminal-exec", "-e", "bash", "-c", "sudo pacman -S --needed solaar && " + note + "; read -rp 'Press Enter to close'"]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "launched": True}
+
+
+def cmd_solaar_dismiss():
+    state = load_state()
+    state["solaarPromptDismissed"] = True
+    save_state(state)
+    return {"ok": True}
 
 
 HID_NESTED = re.compile(r"/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/")
@@ -331,6 +443,7 @@ def build_devices():
         groups.setdefault(n["group"], []).append(n)
 
     batteries = power_supplies()
+    solaar = None
     devices = []
     for gid, members in groups.items():
         pointers = [n for n in members if node_kind(n)]
@@ -395,9 +508,20 @@ def build_devices():
             if any(n["real"].startswith(b["owner"] + "/") for n in members):
                 battery = {"percent": b["percent"], "level": b["level"], "charging": b["charging"]}
                 break
+        hid_ids = [m for n in members for m in HID_ID.findall(n["real"])]
+        logitech = (p.get("ID_VENDOR_ID", "").upper() == LOGITECH) or any(v == LOGITECH for v, _ in hid_ids)
+        if logitech and (battery is not None or not receiver) and (battery is None or battery["percent"] is None):
+            if solaar is None:
+                solaar = solaar_batteries()
+            for _, pid in reversed(hid_ids):  # deepest HID device first: the mouse, not its receiver
+                if pid in solaar:
+                    battery = dict(battery or {"level": ""}, percent=solaar[pid]["percent"],
+                                   charging=solaar[pid]["charging"], source="solaar")
+                    break
         devices.append({
             "id": gid,
             "receiver": receiver,
+            "logitech": logitech,
             "battery": battery,
             "asleep": receiver and battery is None,
             "name": base_name,
@@ -466,7 +590,10 @@ def find_device(devid):
 def cmd_list():
     devices, hypr_ok = build_devices()
     return {"ok": True, "hyprland": hypr_ok, "persisting": loader_installed(),
-            "dataFile": DATA_FILE, "devices": with_values(devices)}
+            "dataFile": DATA_FILE, "devices": with_values(devices),
+            "logitech": any(d["logitech"] for d in devices),
+            "solaar": bool(shutil.which("solaar")),
+            "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed"))}
 
 
 def cmd_set(devid, key, raw):
@@ -546,6 +673,12 @@ def main(argv):
             res = cmd_reset(*args)
         elif cmd == "status":
             res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
+        elif cmd == "solaar-install":
+            res = cmd_solaar_install()
+        elif cmd == "solaar-dismiss":
+            res = cmd_solaar_dismiss()
+        elif cmd == "solaar-refresh":
+            res = cmd_solaar_refresh()
         elif cmd == "install-hypr":
             res = cmd_install_hypr()
         else:
