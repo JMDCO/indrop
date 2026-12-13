@@ -864,6 +864,12 @@ BarWidget {
         text: strings.t("note.remap")
       }
 
+      Dim {
+        width: parent.width
+        visible: card.dev.kind === "mouse" && card.dev.role === "pointer"
+        text: strings.t("note.dpi")
+      }
+
       Button {
         visible: (card.dev.overridden || []).length > 0
         text: strings.t("action.reset")

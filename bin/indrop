@@ -310,6 +310,30 @@ BRANDS = {"046D": "Logitech", "1532": "Razer", "05AC": "Apple", "3434": "Keychro
           "413C": "Dell", "17EF": "Lenovo", "0B05": "ASUS", "056E": "Elecom", "258A": "Glorious", "056A": "Wacom"}
 
 
+VENDOR_NOISE = {"usa", "ltd", "inc", "corp", "corporation", "co", "aps", "gmbh", "ag", "technologies",
+                "technology", "electronics", "international", "imaging", "limited", "llc", "sa"}
+_vendor_cache = {}
+
+
+def vendor_brand(vendor):
+    """Short brand for a USB vendor id: our tidy table first, then the system hardware database."""
+    if not vendor:
+        return ""
+    if vendor in BRANDS:
+        return BRANDS[vendor]
+    if vendor not in _vendor_cache:
+        brand = ""
+        rc, out, _ = run(["systemd-hwdb", "query", "usb:v" + vendor], timeout=2)
+        m = re.search(r"^ID_VENDOR_FROM_DATABASE=(.+)$", out or "", re.M)
+        if m:
+            w = [x.strip(".") for x in m.group(1).split(",")[0].split()]
+            while len(w) > 1 and w[-1].lower() in VENDOR_NOISE:
+                w.pop()
+            brand = " ".join(x.title() if x.isupper() and len(x) > 3 else x for x in w)
+        _vendor_cache[vendor] = brand
+    return _vendor_cache[vendor]
+
+
 def display_name(name, vendor, bluetooth):
     """Tidy a descriptor name for display: "Keychron Keychron C2" -> "Keychron C2",
     "MX Master 3S M Mouse" (Bluetooth, Logitech) -> "Logitech MX Master 3S M"."""
@@ -318,7 +342,7 @@ def display_name(name, vendor, bluetooth):
         w.pop(0)
     if bluetooth and len(w) > 2 and w[-1].lower() == "mouse":
         w.pop()
-    brand = BRANDS.get(vendor or "")
+    brand = vendor_brand(vendor)
     if brand and w and not any(x.lower().rstrip(".") in (brand.lower(), "logi", brand.lower() + " inc") for x in w):
         w.insert(0, brand)
     return " ".join(w) or name
@@ -565,6 +589,7 @@ def build_devices():
             "id": gid,
             "receiver": receiver,
             "logitech": logitech,
+            "vendor": vendor,
             "battery": battery,
             "asleep": receiver and battery is None,
             "name": display_name(base_name, vendor, p.get("ID_BUS") == "bluetooth"),
