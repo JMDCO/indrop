@@ -343,6 +343,39 @@ BarWidget {
     }
   }
 
+  // Tooltip for controls inside the dropdown. The kit's built-in Button
+  // tooltip (tooltipText) is centered on its control, so a long text on a
+  // small control near the panel's left edge ran past the panel's right edge
+  // and off the screen. This one uses the same styled PanelToolTip, but caps
+  // its width to the panel's content (so the text wraps) and shifts it
+  // sideways so it stays between the content's left and right edges. If there
+  // is no room above the control inside the visible panel, it shows below.
+  component ClampedToolTip: PanelToolTip {
+    id: tip
+    required property Item host
+    property string tipText: ""
+    readonly property bool hostHot: !!host && (host.hot === true || host.containsMouse === true)
+    readonly property point hostPos: host ? host.mapToItem(column, 0, 0) : Qt.point(0, 0)
+
+    text: tipText
+    visible: tipText !== "" && hostHot && host.visible
+    width: Math.min(implicitWidth, column.width)
+    x: {
+      var centered = (host ? host.width / 2 : 0) - width / 2
+      var maxX = column.width - width - hostPos.x
+      return Math.round(Math.max(-hostPos.x, Math.min(centered, maxX)))
+    }
+    y: {
+      var above = -height - 3
+      var topInView = hostPos.y - panelFlick.contentY
+      if (topInView + above >= 0) return above
+      if (host && topInView + host.height + 3 + height <= panelFlick.height) return host.height + 3
+      // Neither side fits (panel shorter than the tooltip): stay on the side with more room.
+      if (host && panelFlick.height - (topInView + host.height) > topInView) return host.height + 3
+      return above
+    }
+  }
+
   component Label: Text {
     textFormat: Text.PlainText
     color: Commons.Color.popups.text
@@ -552,17 +585,14 @@ BarWidget {
         }
 
         MouseArea {
+          id: rollerHover
           anchors.fill: roller
           anchors.margins: -Style.space(4)
           visible: !sr.editing
           cursorShape: Qt.PointingHandCursor
           hoverEnabled: true
           onClicked: sr.beginEdit()
-          onContainsMouseChanged: {
-            if (!root.bar) return
-            if (containsMouse) root.bar.showTooltip(this, strings.t("value.editHint"))
-            else root.bar.hideTooltip(this)
-          }
+          ClampedToolTip { host: rollerHover; tipText: rollerHover.containsMouse && !sr.editing ? strings.t("value.editHint") : "" }
         }
 
         TextField {
@@ -928,6 +958,7 @@ BarWidget {
     contentHeight: popup.fittedContentHeight(column.implicitHeight, Style.space(720))
 
     Flickable {
+      id: panelFlick
       anchors.fill: parent
       contentWidth: width
       contentHeight: column.implicitHeight
@@ -979,8 +1010,9 @@ BarWidget {
           Row {
             spacing: Style.space(6)
             Button {
+              id: solaarInstallButton
               text: strings.t("solaar.install")
-              tooltipText: strings.t("solaar.tooltip")
+              ClampedToolTip { host: solaarInstallButton; tipText: strings.t("solaar.tooltip") }
               bordered: true
               fontSize: Style.font.caption
               onClicked: root.solaarAction("solaar-install")
@@ -1020,12 +1052,13 @@ BarWidget {
           Repeater {
             model: root.tabOptions
             delegate: Button {
+              id: tabButton
               required property var modelData
               readonly property string selectedValue: root.currentDevice ? root.currentDevice.id : ""
               text: modelData.label
               iconText: modelData.icon || ""
               iconSize: Style.font.caption  // keeps icon tabs the same height as text-only tabs
-              tooltipText: modelData.tooltip || ""
+              ClampedToolTip { host: tabButton; tipText: modelData.tooltip || "" }
               selected: modelData.value === selectedValue
               bordered: true
               foreground: Commons.Color.foreground
@@ -1043,27 +1076,30 @@ BarWidget {
         }
 
         Button {
+          id: solaarLaterButton
           visible: root.loaded && root.logitech && !root.solaarInstalled && root.solaarDismissed
           text: strings.t("solaar.later")
-          tooltipText: strings.t("solaar.tooltip")
+          ClampedToolTip { host: solaarLaterButton; tipText: strings.t("solaar.tooltip") }
           fontSize: Style.font.caption
           onClicked: root.solaarAction("solaar-install")
         }
 
         Button {
+          id: kbToggleButton
           visible: root.loaded && root.keyboardPointers.length > 0
           text: strings.t(root.showKeyboardPointers ? "kbToggle.hide" : "kbToggle.show")
-          tooltipText: strings.t("kbToggle.tooltip")
+          ClampedToolTip { host: kbToggleButton; tipText: strings.t("kbToggle.tooltip") }
           fontSize: Style.font.caption
           onClicked: root.setKeyboardPointers(!root.showKeyboardPointers)
         }
 
         Button {
+          id: reportButton
           visible: root.loaded
           text: strings.t("report.link")
-          tooltipText: strings.t("report.tooltip")
           fontSize: Style.font.caption
           onClicked: root.reportIssue()
+          ClampedToolTip { host: reportButton; tipText: strings.t("report.tooltip") }
         }
       }
     }
