@@ -56,7 +56,13 @@ BarWidget {
     if (m) return m[2]
     var w = n.split(/\s+/)
     while (w.length > 2 && w[0] === w[1]) w.shift()
-    if (w.length > 2) w.shift()
+    // Only drop a leading brand name; "MX Master" must keep its "MX".
+    var brands = ["logitech", "apple", "keychron", "razer", "microsoft", "corsair", "steelseries", "kensington",
+                  "elecom", "hp", "dell", "lenovo", "asus", "glorious", "zowie", "pulsar", "lamzu", "ploopy",
+                  "synaptics", "elan", "wacom", "8bitdo", "hyperx", "roccat", "cooler", "redragon", "nulea"]
+    if (w.length > 1 && brands.indexOf(w[0].toLowerCase()) >= 0) w.shift()
+    // Bluetooth HID names often end in a redundant "Mouse" ("MX Master 3S M Mouse").
+    if (w.length > 2 && /^mouse$/i.test(w[w.length - 1])) w.pop()
     return w.join(" ")
   }
   readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: d.asleep ? strings.t("tab.asleep").arg(tabLabel(d)) : tabLabel(d), icon: d.role === "pointer" ? "" : "\u{F030C}", tooltip: d.role === "pointer" ? d.name : strings.t("keyboardPointer.tooltip").arg(d.name) } })
@@ -973,6 +979,7 @@ BarWidget {
               readonly property string selectedValue: root.currentDevice ? root.currentDevice.id : ""
               text: modelData.label
               iconText: modelData.icon || ""
+              iconSize: Style.font.caption  // keeps icon tabs the same height as text-only tabs
               tooltipText: modelData.tooltip || ""
               selected: modelData.value === selectedValue
               bordered: true
