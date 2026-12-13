@@ -58,7 +58,7 @@
   "value.editHint": "Click to type an exact value",
   "setting.scroll_factor.hint": "×1.00 is your system default. Chromium and Electron apps may show less of a change than native apps.",
   "kind.keyboardPointer": "Keyboard mouse function",
-  "keyboardPointer.tooltip": "%1 (mouse function built into the keyboard)",
+  "keyboardPointer.tooltip": "%1\nMouse function built into the keyboard",
   "keyboardPointer.note": "This is the hidden mouse function built into your keyboard (mouse keys or a pointer layer), not a separate mouse. Its settings only affect pointer moves made from the keyboard.",
   "battery.level.full": "Full",
   "battery.level.high": "High",
