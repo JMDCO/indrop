@@ -10,11 +10,17 @@ Commands (all print one JSON object on stdout):
   indrop solaar-dismiss            Remember that the Solaar prompt was declined
   indrop keyboard-pointers show|hide  Show or hide keyboards' built-in mouse functions (hidden by default)
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
+  indrop report                    Versions, anonymized device list and settings, recent log: JSON for a bug report
+  indrop report --url              Print a ready-to-open GitHub issue URL with that info filled in (nothing is sent)
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
 they are never interpolated into shell commands, and are escaped as Lua strings
 (control characters rejected) before reaching `hyprctl eval`.
+
+Errors are appended to ~/.local/state/indrop/indrop.log (capped, device names and
+addresses scrubbed). `indrop report` never includes device names either.
 """
+import datetime
 import json
 import os
 import re
@@ -22,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 
 HOME = os.path.expanduser("~")
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
@@ -31,7 +38,13 @@ LOADER_DEST = os.path.join(HYPR_DIR, "indrop.lua")
 HYPRLAND_LUA = os.path.join(HYPR_DIR, "hyprland.lua")
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOADER_SRC = os.path.join(PLUGIN_DIR, "hypr", "indrop.lua")
-STATE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "indrop", "state.json")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "indrop")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+LOG_FILE = os.path.join(STATE_DIR, "indrop.log")
+LOG_MAX = 256 * 1024
+ISSUE_URL = "https://github.com/JMDCO/indrop/issues/new"
+ISSUE_TEMPLATE = "bug_report.yml"
+URL_MAX = 6000
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "indrop")
 SOLAAR_CACHE = os.path.join(CACHE_DIR, "solaar.json")
 SOLAAR_LOCK = os.path.join(CACHE_DIR, "solaar.lock")
@@ -92,6 +105,72 @@ def read(path, default=""):
         return default
 
 
+# ---- Logging -----------------------------------------------------------------------------
+# Device names (and Bluetooth addresses) can identify a person, so they never reach the log:
+# every name seen during this run is replaced with "<device>" before a line is written.
+_scrub_names = set()
+_MAC = re.compile(r"(?:[0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}")
+
+
+def remember_names(*names):
+    for n in names:
+        n = (n or "").strip()
+        if len(n) >= 3:
+            _scrub_names.add(n)
+
+
+def scrub(text):
+    text = str(text)
+    for n in sorted(_scrub_names, key=len, reverse=True):
+        text = re.sub(re.escape(n), "<device>", text, flags=re.I)
+    text = _MAC.sub("<address>", text)
+    if HOME and HOME != "/":
+        text = text.replace(HOME, "~")
+    return " ".join(text.split())
+
+
+def log(cmd, message):
+    """Append one line to the log. Never raises: logging must not break a command."""
+    try:
+        line = "%s %s: %s" % (datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                              scrub(cmd)[:40], scrub(message)[:300])
+        os.makedirs(STATE_DIR, exist_ok=True)
+        try:
+            tail = read_tail(LOG_FILE).splitlines()[-1:]
+        except OSError:
+            tail = []
+        if tail and tail[0].split(" ", 1)[-1] == line.split(" ", 1)[-1]:
+            try:  # same error again within ten minutes (e.g. while the panel polls): skip it
+                then = datetime.datetime.fromisoformat(tail[0].split(" ", 1)[0])
+                if (datetime.datetime.now().astimezone() - then).total_seconds() < 600:
+                    return
+            except ValueError:
+                pass
+        try:
+            if os.path.getsize(LOG_FILE) > LOG_MAX:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+        except OSError:
+            pass
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def read_tail(path, size=4096):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - size))
+        return f.read().decode("utf-8", errors="replace")
+
+
+def log_tail(n):
+    try:
+        return [scrub(l) for l in read_tail(LOG_FILE, 16384).splitlines()[-n:]]
+    except OSError:
+        return []
+
+
 def bitmap(text):
     """Parse a sysfs capability bitmap (space-separated hex words, most significant first)."""
     words = text.split()
@@ -140,6 +219,7 @@ def scan_evdev():
         sysdev = os.path.join(base, e)
         dev = os.path.join(sysdev, "device")
         name = read(os.path.join(dev, "name"))
+        remember_names(name, internal_name(name))
         props = udev_props(sysdev)
         rel = bitmap(read(os.path.join(dev, "capabilities", "rel")))
         keys = bitmap(read(os.path.join(dev, "capabilities", "key")))
@@ -441,9 +521,15 @@ def hypr_devices():
     if code != 0:
         return None
     try:
-        return json.loads(out)
+        data = json.loads(out)
     except ValueError:
         return None
+    if isinstance(data, dict):
+        for group in data.values():
+            for dev in group if isinstance(group, list) else []:
+                if isinstance(dev, dict):
+                    remember_names(dev.get("name"))
+    return data
 
 
 def hypr_option(opt):
@@ -547,6 +633,8 @@ def apply_live(name, key, value):
     code, out, err = run(["hyprctl", "eval", expr])
     text = (out + err).strip()
     if code != 0 or not text.startswith("ok"):
+        remember_names(name)
+        log("hyprctl-eval", "failed setting %s: %s" % (key, text or "no output"))
         raise RuntimeError(text or "hyprctl eval failed")
 
 
@@ -676,6 +764,7 @@ def build_devices():
             "bus": caps["bus"],
             "hyprNames": hnames,
             "hwKey": hw_key(*key_id) if key_id and key_id[0] != "0000" else "",
+            "usbId": (p.get("ID_VENDOR_ID", "") + ":" + p.get("ID_MODEL_ID", "")).upper() if p.get("ID_VENDOR_ID") else "",
             "caps": caps,
             "scrollButtons": scroll_buttons,
             "settings": settings,
@@ -775,6 +864,8 @@ def cmd_reset(devid, key=None):
     # Per-device values set at runtime can only be cleared by re-reading the config.
     run(["hyprctl", "reload"])
     _, errs, _ = run(["hyprctl", "configerrors"])
+    if errs.strip():
+        log("reset", "hyprctl configerrors: " + errs.strip())
     return {"ok": True, "reloaded": True, "configErrors": errs.strip()}
 
 
@@ -805,7 +896,118 @@ def cmd_install_hypr():
             f.write("\n".join(lines))
     run(["hyprctl", "reload"])
     _, errs, _ = run(["hyprctl", "configerrors"])
+    if errs.strip():
+        log("install-hypr", "hyprctl configerrors: " + errs.strip())
     return {"ok": True, "loader": LOADER_DEST, "backups": backups, "configErrors": errs.strip()}
+
+
+def plugin_version():
+    try:
+        with open(os.path.join(PLUGIN_DIR, "manifest.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("version", "unknown"))
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def first_line(cmd, default="unknown"):
+    exe = shutil.which(cmd[0])
+    if not exe and cmd[0].startswith("omarchy-"):
+        alt = os.path.join("/usr/share/omarchy/bin", cmd[0])
+        exe = alt if os.path.exists(alt) else None
+    if not exe:
+        return default
+    code, out, _ = run([exe] + cmd[1:])
+    lines = out.strip().splitlines()
+    return lines[0].strip()[:120] if code == 0 and lines else default
+
+
+def hyprland_version():
+    line = first_line(["hyprctl", "version"])
+    m = re.match(r"^Hyprland (\S+) built from branch \S+ at commit ([0-9a-f]{7})", line)
+    return "%s (%s)" % (m.group(1), m.group(2)) if m else line
+
+
+CONNECTIONS = {"usb": "USB", "bluetooth": "Bluetooth"}
+
+
+def anon_devices(devices):
+    """One entry per pointer device with no names or addresses: brand, generic type,
+    connection and vendor:product id only."""
+    out, seen = [], {}
+    for d in devices:
+        ident = d.get("hwKey") or d.get("usbId") or ""
+        vid = ident.split(":")[0] if ident else d.get("vendor", "")
+        brand = vendor_brand(vid) or "Unknown brand"
+        kind = "keyboard mouse function" if d.get("role") == "keyboard-pointer" else d.get("kind", "pointer")
+        bus = d.get("bus", "")
+        conn = "USB receiver" if d.get("receiver") else CONNECTIONS.get(bus, bus or "unknown")
+        label = "%s %s (%s%s)" % (brand, kind, conn, ", " + ident if ident else "")
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            label += " #%d" % seen[label]
+        out.append({
+            "label": label, "brand": brand, "type": kind, "connection": conn, "id": ident,
+            "settings": {k: to_text(d["values"][k]) for k in d.get("overridden", []) if k in d["values"]},
+        })
+    return out
+
+
+def system_info(info, log_lines):
+    lines = ["InDrop: " + info["indrop"], "Omarchy: " + info["omarchy"], "Hyprland: " + info["hyprland"],
+             "Kernel: " + info["kernel"], "Solaar installed: " + ("yes" if info["solaar"] else "no"),
+             "Saving enabled: " + ("yes" if info["persisting"] else "no"), "", "Pointer devices:"]
+    if not info["devices"]:
+        lines.append("  (none detected)")
+    for i, d in enumerate(info["devices"], 1):
+        lines.append("  %d. %s" % (i, d["label"]))
+        lines.append("     InDrop settings: " + (", ".join("%s=%s" % kv for kv in sorted(d["settings"].items())) or "none"))
+    lines += ["", "Recent log:"] + (["  " + l for l in log_lines] or ["  (empty)"])
+    return "\n".join(lines)
+
+
+def issue_url(info, log_lines):
+    """Prefill the bug form's system-info field. The URL stays under URL_MAX: oldest log
+    lines go first, then the log, then device settings, then the text is cut."""
+    log_lines = list(log_lines)
+    infoc = dict(info, devices=[dict(d) for d in info["devices"]])
+
+    def build(text):
+        q = urllib.parse.urlencode({"template": ISSUE_TEMPLATE, "system-info": text}, quote_via=urllib.parse.quote)
+        return ISSUE_URL + "?" + q
+
+    url = build(system_info(infoc, log_lines))
+    while len(url) > URL_MAX and log_lines:
+        log_lines.pop(0)
+        url = build(system_info(infoc, log_lines))
+    if len(url) > URL_MAX:
+        for d in infoc["devices"]:
+            d["settings"] = {}
+        url = build(system_info(infoc, log_lines))
+    text = system_info(infoc, log_lines)
+    while len(url) > URL_MAX and text:
+        text = text[:max(0, len(text) - 100)]
+        url = build(text)
+    return url
+
+
+def cmd_report(url_only=False):
+    devices, _ = build_devices()
+    with_values(devices)
+    info = {
+        "indrop": plugin_version(),
+        "omarchy": first_line(["omarchy-version"]),
+        "hyprland": hyprland_version(),
+        "kernel": first_line(["uname", "-r"]),
+        "solaar": bool(shutil.which("solaar")),
+        "persisting": loader_installed(),
+        "devices": anon_devices(devices),
+    }
+    log_lines = log_tail(15)
+    info["log"] = log_lines
+    info["systemInfo"] = system_info(info, log_lines)
+    info["url"] = issue_url(info, log_lines)
+    info["urlLength"] = len(info["url"])
+    return info
 
 
 def main(argv):
@@ -832,11 +1034,19 @@ def main(argv):
             res = cmd_solaar_refresh()
         elif cmd == "install-hypr":
             res = cmd_install_hypr()
+        elif cmd == "report" and args in ([], ["--url"]):
+            res = dict(cmd_report(), ok=True)
+            if args:
+                print(res["url"])
+                return 0
         else:
+            log(cmd, "unknown command or wrong arguments")
             print(__doc__)
             return 2
     except Exception as e:  # report every failure as JSON for the widget
         res = {"ok": False, "error": str(e)}
+    if not res.get("ok"):
+        log(cmd, "error: " + str(res.get("error", "failed")))
     print(json.dumps(res))
     return 0 if res.get("ok") else 1
 

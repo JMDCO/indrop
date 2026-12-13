@@ -278,6 +278,25 @@ BarWidget {
     solaarProc.command = [backend, cmd]
     solaarProc.running = true
   }
+  // "Report an issue": the backend prints a prefilled GitHub issue URL (versions, anonymized
+  // device list, recent log). We only open it in the browser; nothing is sent from here.
+  Process {
+    id: reportProc
+    command: [root.backend, "report", "--url"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var url = text.trim()
+        if (/^https:\/\/github\.com\/JMDCO\/indrop\/issues\/new\?[^\s]+$/.test(url))
+          Util.execArgv(["xdg-open", url])
+      }
+    }
+  }
+  function reportIssue() {
+    if (reportProc.running) return
+    reportProc.running = true
+    close()
+  }
   function setKeyboardPointers(show) {
     showKeyboardPointers = show
     solaarProc.command = [backend, "keyboard-pointers", show ? "show" : "hide"]
@@ -1037,6 +1056,14 @@ BarWidget {
           tooltipText: strings.t("kbToggle.tooltip")
           fontSize: Style.font.caption
           onClicked: root.setKeyboardPointers(!root.showKeyboardPointers)
+        }
+
+        Button {
+          visible: root.loaded
+          text: strings.t("report.link")
+          tooltipText: strings.t("report.tooltip")
+          fontSize: Style.font.caption
+          onClicked: root.reportIssue()
         }
       }
     }

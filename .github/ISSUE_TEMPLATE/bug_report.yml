@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in InDrop isn't working the way it should.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping make InDrop better. Opening this form from the panel's **Report an issue** link fills in the *System info* box for you. Nothing is sent until you press **Submit new issue**, so look it over first. Device names are never included, only brand, type, connection and vendor:product id.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what were you doing?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the InDrop panel
+        2. ...
+    validations:
+      required: false
+  - type: textarea
+    id: system-info
+    attributes:
+      label: System info
+      description: Filled in by the panel's "Report an issue" link, or run `indrop report` in a terminal and paste the `systemInfo` text. Please check it before submitting.
+      render: shell
+    validations:
+      required: false

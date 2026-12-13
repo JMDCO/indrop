@@ -78,5 +78,7 @@
   "note.dpi": "If this mouse has a DPI button, it changes speed inside the mouse without telling Linux, so InDrop can't show the current DPI. Pointer speed here scales on top of whatever DPI the mouse is set to.",
   "kbToggle.show": "Show keyboard mouse functions",
   "kbToggle.hide": "Hide keyboard mouse functions",
-  "kbToggle.tooltip": "Some keyboards have a built-in mouse function (mouse keys).\nOnly useful if you've set it up on your keyboard."
+  "kbToggle.tooltip": "Some keyboards have a built-in mouse function (mouse keys).\nOnly useful if you've set it up on your keyboard.",
+  "report.link": "Report an issue",
+  "report.tooltip": "Opens a pre-filled bug report on GitHub in your browser.\nNothing is sent until you submit it, and device names are left out."
 }

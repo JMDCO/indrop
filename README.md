@@ -28,7 +28,7 @@ require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-dev
 
 `require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
 
-To remove it later: `omarchy plugin remove jmdco.indrop`. Your saved per-device settings stay in effect after that, because `~/.config/hypr/indrop.lua` and `indrop.devices` are left behind. To remove them too, delete the `hypr.indrop` line from `hyprland.lua`, delete `~/.config/hypr/indrop.lua` and `~/.config/hypr/indrop.devices`, and run `hyprctl reload`. The panel's own state lives in `~/.local/state/indrop` and `~/.cache/indrop`.
+To remove it later: `omarchy plugin remove jmdco.indrop`. Your saved per-device settings stay in effect after that, because `~/.config/hypr/indrop.lua` and `indrop.devices` are left behind. To remove them too, delete the `hypr.indrop` line from `hyprland.lua`, delete `~/.config/hypr/indrop.lua` and `~/.config/hypr/indrop.devices`, and run `hyprctl reload`. The panel's own state and error log live in `~/.local/state/indrop` (`state.json`, `indrop.log`) and `~/.cache/indrop`.
 
 ## Why
 
@@ -90,7 +90,7 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 - Doesn't remap buttons or wheels yet. That's planned for v2.0 (see [Roadmap](#roadmap)). Until then, use Hyprland binds, a remapper, or the mouse's onboard profiles.
 - Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own files (`~/.config/hypr/indrop.lua` and `indrop.devices`).
 - Won't run in the background. Nothing runs while the dropdown is closed.
-- Won't phone home. No telemetry. The only network use is the optional Solaar install, which goes through Omarchy's package installer and happens only if you say yes.
+- Won't phone home. No telemetry. The only network use is the optional Solaar install, which goes through Omarchy's package installer and happens only if you say yes. Bug reports are opened in your browser for you to review, and never sent automatically (see [Reporting bugs](#reporting-bugs)).
 
 ## How it works
 
@@ -108,9 +108,18 @@ bin/indrop set <device-id> sensitivity 0.3
 bin/indrop reset <device-id> [key,key]
 bin/indrop status
 bin/indrop keyboard-pointers show|hide
+bin/indrop report [--url]             # versions, anonymized devices and settings, recent log
 ```
 
 To open the panel from a keyboard shortcut, bind `omarchy-shell jmdco.indrop toggle` (also `open` and `close`).
+
+## Reporting bugs
+
+Open the panel and click **Report an issue** at the bottom. It opens a pre-filled bug report on GitHub in your browser. Nothing is sent automatically: you read the form, add what happened, and press **Submit new issue** yourself (you need a GitHub account).
+
+The *System info* box is filled in for you with the InDrop, Omarchy, Hyprland and kernel versions, whether Solaar is installed, your pointer devices and any settings you've changed in InDrop, and the last few lines of InDrop's log. Device names are left out on purpose, because Bluetooth names can include a person's name. Each device appears only as a brand, a generic type (mouse, touchpad, …), how it connects and its vendor:product id, for example `Apple touchpad (USB, 05AC:0265)`.
+
+InDrop writes errors to `~/.local/state/indrop/indrop.log` (capped at about 256 KB, with device names and addresses scrubbed). From a terminal, `bin/indrop report` prints everything above as JSON, and `bin/indrop report --url` prints just the link, so you can look before you open anything.
 
 ## Limitations
 
