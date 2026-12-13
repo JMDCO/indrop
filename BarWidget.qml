@@ -677,7 +677,7 @@ BarWidget {
         anchors.right: batteryBox.left
         anchors.rightMargin: Style.space(8)
         spacing: Style.space(1)
-        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
+        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width; bottomPadding: Style.space(10) }
         Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
       }
       Row {
