@@ -41,6 +41,7 @@ These were tested by hand on Omarchy 4.x during the beta:
 | Device | Type | Connection | Notes |
 |---|---|---|---|
 | Apple Magic Trackpad 2 | Trackpad | USB cable and Bluetooth | Settings are shared between USB and Bluetooth. Battery over Bluetooth. |
+| Microsoft Surface Type Cover (Surface Pro 5) | Trackpad | Type Cover connector (shows as USB) | Tested with the linux-surface kernel. Shows as Microsoft Surface Type Cover Mouse; its touchpad and mouse nodes are grouped into one entry. |
 | Logitech G305 | Mouse | Lightspeed receiver | Exact battery percentage with the optional [Solaar](https://github.com/pwr-Solaar/Solaar). |
 | Logitech MX Master 3S for Mac | Mouse | Bluetooth | Battery from BlueZ. |
 | Logitech MX Anywhere 3 | Mouse | Bluetooth | Battery from BlueZ. Works alongside a second Bluetooth mouse. |
