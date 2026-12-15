@@ -1049,6 +1049,7 @@ BarWidget {
           Dim { width: parent.width; text: strings.t("persist.missing") }
           Button {
             text: strings.t("persist.enable")
+            bordered: true
             fontSize: Style.font.caption
             onClicked: root.installLoader()
           }
