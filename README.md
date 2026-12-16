@@ -2,6 +2,8 @@
 
 **Mouse and trackpad settings, right in the Omarchy bar.** Pick a device, drag a slider, done.
 
+[Launch video](https://www.youtube.com/watch?v=eSXuwxEPlV8) · [InDrop on jmdco.design](https://jmdco.design/#indrop)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
@@ -9,15 +11,15 @@
   </picture>
 </p>
 
-> **Public beta (v0.1.30).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `bin/indrop list` helps a lot.
+> **Public beta (v0.1.30).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list` helps a lot.
 
-A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
+A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and, once saving is enabled, are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
 
 ## Install
 
 ```bash
 omarchy plugin add https://github.com/JMDCO/indrop --enable
-omarchy bar put jmdco.indrop --after omarchy.agents   # or wherever you like it
+omarchy bar move jmdco.indrop --after omarchy.agents   # optional, or wherever you like it
 ```
 
 The first time you open it, InDrop offers **Enable saving**. That copies `hypr/indrop.lua` to `~/.config/hypr/indrop.lua` and adds one line to `~/.config/hypr/hyprland.lua` (after `require("hypr.input")`, with a timestamped backup of the file first):
@@ -29,6 +31,14 @@ require("default.hypr.require_optional").module("hypr.indrop") -- InDrop per-dev
 `require_optional` means Hyprland keeps loading fine if you later remove InDrop. You can run the same step from a terminal: `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop install-hypr`.
 
 To remove it later: `omarchy plugin remove jmdco.indrop`. Your saved per-device settings stay in effect after that, because `~/.config/hypr/indrop.lua` and `indrop.devices` are left behind. To remove them too, delete the `hypr.indrop` line from `hyprland.lua`, delete `~/.config/hypr/indrop.lua` and `~/.config/hypr/indrop.devices`, and run `hyprctl reload`. The panel's own state and error log live in `~/.local/state/indrop` (`state.json`, `indrop.log`) and `~/.cache/indrop`.
+
+## Update
+
+```bash
+omarchy plugin update jmdco.indrop
+```
+
+`omarchy update` updates Omarchy itself, but it does not update plugins installed from git. Run the command above afterwards to get the latest InDrop. It updates to the latest commit on `main`.
 
 ## Why
 
@@ -105,12 +115,12 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 Command line:
 
 ```bash
-bin/indrop list                       # JSON: devices, capabilities, current values
-bin/indrop set <device-id> sensitivity 0.3
-bin/indrop reset <device-id> [key,key]
-bin/indrop status
-bin/indrop keyboard-pointers show|hide
-bin/indrop report [--url]             # versions, anonymized devices and settings, recent log
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list                       # JSON: devices, capabilities, current values
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop set <device-id> sensitivity 0.3
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop reset <device-id> [key,key]
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop status
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop keyboard-pointers show|hide
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop report [--url]             # versions, anonymized devices and settings, recent log
 ```
 
 To open the panel from a keyboard shortcut, bind `omarchy-shell jmdco.indrop toggle` (also `open` and `close`).
@@ -121,7 +131,7 @@ Open the panel and click **Report an issue** at the bottom. It opens a pre-fille
 
 The *System info* box is filled in for you with the InDrop, Omarchy, Hyprland and kernel versions, whether Solaar is installed, your pointer devices and any settings you've changed in InDrop, and the last few lines of InDrop's log. Device names are left out on purpose, because Bluetooth names can include a person's name. Each device appears only as a brand, a generic type (mouse, touchpad, …), how it connects and its vendor:product id, for example `Apple touchpad (USB, 05AC:0265)`.
 
-InDrop writes errors to `~/.local/state/indrop/indrop.log` (capped at about 256 KB, with device names and addresses scrubbed). From a terminal, `bin/indrop report` prints everything above as JSON, and `bin/indrop report --url` prints just the link, so you can look before you open anything.
+InDrop writes errors to `~/.local/state/indrop/indrop.log` (capped at about 256 KB, with device names and addresses scrubbed). From a terminal, `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop report` prints everything above as JSON, and `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop report --url` prints just the link, so you can look before you open anything.
 
 ## Limitations
 
