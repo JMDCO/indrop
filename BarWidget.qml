@@ -431,13 +431,66 @@ BarWidget {
       anchors.right: swTrack.left
       anchors.verticalCenter: parent.verticalCenter
     }
-    ToggleSwitch {
+    Item {
       id: swTrack
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      checked: sw.checked
-      cursorPad: Style.space(3)
-      onToggled: sw.toggled()
+      readonly property color onColor: Commons.Color.accent
+      readonly property int cursorPad: Style.space(3)
+      readonly property bool rounded: Style.cornerRadius > 0
+      readonly property int trackHeight: Math.max(22, Math.round(Style.spacing.controlHeight * 0.55))
+      readonly property int trackWidth: Math.round(trackHeight * 1.9)
+      readonly property int knobInset: Math.max(
+        Math.ceil(Math.max(track.borderTop, 1)) + 1,
+        Math.round((trackHeight - Math.round(trackHeight * 0.72)) / 2)
+      )
+      readonly property int knobSize: Math.max(4, trackHeight - knobInset * 2)
+      implicitWidth: trackWidth + cursorPad * 2
+      implicitHeight: trackHeight + cursorPad * 2
+
+      BorderSurface {
+        anchors.fill: parent
+        visible: swMouse.containsMouse
+        color: "transparent"
+        radius: Style.cornerRadius
+        borderSpec: Border.controlSpec("hover-cursor", Commons.Color.foreground, Commons.Color.accent)
+      }
+
+      BorderSurface {
+        id: track
+        width: swTrack.trackWidth
+        height: swTrack.trackHeight
+        anchors.centerIn: parent
+        radius: swTrack.rounded ? height / 2 : 0
+        color: sw.checked
+          ? swTrack.onColor
+          : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
+        borderSpec: sw.checked
+          ? Border.flat(swTrack.onColor, Math.max(1, Border.top(Border.controlSpec("selected", Commons.Color.foreground, Commons.Color.accent))))
+          : Border.flat(Util.alpha(Commons.Color.foreground, 0.35), Math.max(1, Border.top(Border.controlSpec("normal", Commons.Color.foreground, Commons.Color.accent))))
+
+        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+        Rectangle {
+          width: swTrack.knobSize
+          height: swTrack.knobSize
+          radius: swTrack.rounded ? height / 2 : 0
+          x: sw.checked ? track.width - width - swTrack.knobInset : swTrack.knobInset
+          y: swTrack.knobInset
+          color: sw.checked ? Commons.Color.background : Util.alpha(Commons.Color.foreground, 0.45)
+
+          Behavior on x { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+        }
+      }
+
+      MouseArea {
+        id: swMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: sw.toggled()
+      }
     }
   }
 

@@ -11,7 +11,7 @@
   </picture>
 </p>
 
-> **Public beta (v0.1.30).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list` helps a lot.
+> **Public beta (v0.1.31).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list` helps a lot.
 
 A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and, once saving is enabled, are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
 
@@ -150,6 +150,10 @@ InDrop writes errors to `~/.local/state/indrop/indrop.log` (capped at about 256 
 - **Later idea:** optionally ask the system's local AI agent for a friendly name for odd devices. It would stay optional and work offline.
 
 Plans can change, and nothing here has a date yet.
+
+## Credits
+
+Built by [JMDCO](https://jmdco.design) with Hephaestus (Grok Bot).
 
 ## License
 
