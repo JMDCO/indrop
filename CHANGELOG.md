@@ -2,6 +2,10 @@
 
 All notable changes to InDrop are documented here and on the [GitHub Releases](https://github.com/JMDCO/indrop/releases) page.
 
+## [v0.1.32-beta](https://github.com/JMDCO/indrop/releases/tag/v0.1.32-beta) — 2026-12-17
+
+- **Grouped section boxes inside the dropdown:** organized each device's controls into subtle inset boxes (**Device header**, **Pointer**, **Scrolling**, and **Tapping & buttons**) that match every Omarchy theme and automatically hide when a device has no settings in that group.
+
 ## [v0.1.31-beta](https://github.com/JMDCO/indrop/releases/tag/v0.1.31-beta) — 2026-12-17
 
 - **Clearer toggle switches across all themes:** active switches now render as a solid filled pill using your theme's accent color with a contrasting knob, while inactive switches stay hollow and muted so "on" vs. "off" is unmistakable even on monochrome or muted Omarchy themes.

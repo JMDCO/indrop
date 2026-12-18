@@ -827,6 +827,25 @@ BarWidget {
     }
   }
 
+  component SectionBox: BorderSurface {
+    id: sbox
+    default property alias content: inner.data
+    property real pad: Style.space(10)
+    width: parent ? parent.width : 0
+    implicitHeight: inner.implicitHeight + pad * 2
+    radius: Style.cornerRadius
+    color: Util.alpha(Commons.Color.foreground, 0.04)
+    borderSpec: Border.flat(Util.alpha(Commons.Color.foreground, 0.14), 1)
+    Column {
+      id: inner
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: sbox.pad
+      spacing: Style.space(8)
+    }
+  }
+
   component DeviceCard: Column {
     id: card
     required property var modelData
@@ -840,72 +859,70 @@ BarWidget {
 
     PanelSeparator { width: parent.width; visible: card.index > 0 }
 
-    Item {
-      width: parent.width
-      implicitHeight: headCol.implicitHeight
-      Column {
-        id: headCol
-        anchors.left: parent.left
-        anchors.right: batteryBox.left
-        anchors.rightMargin: Style.space(8)
-        spacing: Style.space(1)
-        Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
-        Item { width: 1; height: Style.space(7) }  // gap between the name line and the description
-        Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
-      }
-      Row {
-        id: batteryBox
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.space(4)
-        visible: root.batteryText(card.dev) !== ""
-        width: visible ? implicitWidth : 0
-        readonly property bool low: !!card.dev.battery && ((card.dev.battery.percent !== null && card.dev.battery.percent !== undefined && card.dev.battery.percent <= 20) || /^(low|critical)$/i.test(card.dev.battery.level || ""))
-        Label {
-          text: root.batteryIcon(card.dev)
-          font.pixelSize: Style.font.subtitle
-          color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
-          anchors.verticalCenter: parent.verticalCenter
+    SectionBox {
+      Item {
+        width: parent.width
+        implicitHeight: headCol.implicitHeight
+        Column {
+          id: headCol
+          anchors.left: parent.left
+          anchors.right: batteryBox.left
+          anchors.rightMargin: Style.space(8)
+          spacing: Style.space(1)
+          Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
+          Item { width: 1; height: Style.space(7) }  // gap between the name line and the description
+          Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
         }
-        Label {
-          text: root.batteryText(card.dev)
-          font.bold: true
-          font.pixelSize: Style.font.subtitle
-          color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
-          anchors.verticalCenter: parent.verticalCenter
+        Row {
+          id: batteryBox
+          anchors.right: parent.right
+          anchors.top: parent.top
+          spacing: Style.space(4)
+          visible: root.batteryText(card.dev) !== ""
+          width: visible ? implicitWidth : 0
+          readonly property bool low: !!card.dev.battery && ((card.dev.battery.percent !== null && card.dev.battery.percent !== undefined && card.dev.battery.percent <= 20) || /^(low|critical)$/i.test(card.dev.battery.level || ""))
+          Label {
+            text: root.batteryIcon(card.dev)
+            font.pixelSize: Style.font.subtitle
+            color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
+            anchors.verticalCenter: parent.verticalCenter
+          }
+          Label {
+            text: root.batteryText(card.dev)
+            font.bold: true
+            font.pixelSize: Style.font.subtitle
+            color: batteryBox.low && Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
+            anchors.verticalCenter: parent.verticalCenter
+          }
         }
+      }
+
+      Dim {
+        width: parent.width
+        visible: !!card.dev.asleep
+        text: strings.t("asleep.note")
+      }
+
+      Dim {
+        width: parent.width
+        visible: card.dev.role !== "pointer"
+        text: strings.t("keyboardPointer.note")
       }
     }
 
-    Dim {
-      width: parent.width
-      visible: !!card.dev.asleep
-      text: strings.t("asleep.note")
-    }
-
-    Dim {
-      width: parent.width
-      visible: card.dev.role !== "pointer"
-      text: strings.t("keyboardPointer.note")
-    }
-
-    // Pointer speed first: the reason most people open this.
-    SliderRow {
-      big: true
-      origin: 1
-      label: strings.t("setting.sensitivity")
-      value: root.sensitivityShown(card.v.sensitivity)
-      minimum: 0
-      maximum: 2
-      step: 0.05
-      onMoved: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
-      onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
-    }
-
-    Column {
-      width: parent.width
-      spacing: Style.space(8)
-      visible: card.open
+    // Pointer speed and acceleration.
+    SectionBox {
+      SliderRow {
+        big: true
+        origin: 1
+        label: strings.t("setting.sensitivity")
+        value: root.sensitivityShown(card.v.sensitivity)
+        minimum: 0
+        maximum: 2
+        step: 0.05
+        onMoved: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
+        onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
+      }
 
       ChoiceRow {
         visible: card.has("accel_profile")
@@ -921,6 +938,15 @@ BarWidget {
           else root.setValue(card.dev.id, "accel_profile", x)
         }
       }
+    }
+
+    // Scrolling.
+    SectionBox {
+      visible: card.open && (
+        card.has("scroll_factor") ||
+        card.has("natural_scroll") ||
+        (card.has("scroll_button") && !(card.dev.caps && card.dev.caps.verticalWheel))
+      )
 
       SliderRow {
         visible: card.has("scroll_factor")
@@ -942,6 +968,34 @@ BarWidget {
         checked: !!card.v.natural_scroll
         onToggled: root.setValue(card.dev.id, "natural_scroll", !card.v.natural_scroll)
       }
+
+      ChoiceRow {
+        // Only for wheel-less pointers (trackballs and the like).
+        visible: card.has("scroll_button") && !(card.dev.caps && card.dev.caps.verticalWheel)
+        label: strings.t("setting.scroll_button")
+        value: card.v.scroll_method === "on_button_down" && card.v.scroll_button ? String(card.v.scroll_button) : "off"
+        options: [{ value: "off", label: strings.t("scrollButton.off") }].concat((card.dev.scrollButtons || []).map(function(b) {
+          return { value: String(b.code), label: strings.t("button." + b.label.toLowerCase().replace(/ /g, "")) }
+        }))
+        onPicked: function(x) {
+          if (x === "off") root.resetKeys(card.dev.id, "scroll_method,scroll_button")
+          else { root.setValue(card.dev.id, "scroll_method", "on_button_down"); root.setValue(card.dev.id, "scroll_button", Number(x)) }
+        }
+      }
+    }
+
+    // Tapping & buttons.
+    SectionBox {
+      visible: card.open && (
+        card.has("tap_to_click") ||
+        card.has("tap_and_drag") ||
+        card.has("clickfinger_behavior") ||
+        card.has("disable_while_typing") ||
+        card.has("middle_button_emulation") ||
+        card.has("left_handed") ||
+        card.has("drag_lock")
+      )
+
       SwitchRow {
         visible: card.has("tap_to_click")
         label: strings.t("setting.tap_to_click")
@@ -990,67 +1044,53 @@ BarWidget {
         ]
         onPicked: function(x) { root.setValue(card.dev.id, "drag_lock", Number(x)) }
       }
+    }
 
-      ChoiceRow {
-        // Only for wheel-less pointers (trackballs and the like).
-        visible: card.has("scroll_button") && !(card.dev.caps && card.dev.caps.verticalWheel)
-        label: strings.t("setting.scroll_button")
-        value: card.v.scroll_method === "on_button_down" && card.v.scroll_button ? String(card.v.scroll_button) : "off"
-        options: [{ value: "off", label: strings.t("scrollButton.off") }].concat((card.dev.scrollButtons || []).map(function(b) {
-          return { value: String(b.code), label: strings.t("button." + b.label.toLowerCase().replace(/ /g, "")) }
-        }))
-        onPicked: function(x) {
-          if (x === "off") root.resetKeys(card.dev.id, "scroll_method,scroll_button")
-          else { root.setValue(card.dev.id, "scroll_method", "on_button_down"); root.setValue(card.dev.id, "scroll_button", Number(x)) }
-        }
+    Dim {
+      width: parent.width
+      visible: card.open && card.dev.kind !== "touchpad" && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
+      text: strings.t("note.remap")
+    }
+
+    Dim {
+      width: parent.width
+      visible: card.open && card.dev.kind === "mouse" && card.dev.role === "pointer"
+      text: strings.t("note.dpi")
+    }
+
+    Button {
+      visible: card.open && (card.dev.overridden || []).length > 0 && root.resetConfirmId !== card.dev.id
+      text: strings.t("action.reset")
+      fontSize: Style.font.caption
+      onClicked: root.armResetConfirm(card.dev.id)
+    }
+
+    // First click only asks; Yes runs the reset, Cancel or 5 s of no answer
+    // puts the button back.
+    Row {
+      spacing: Style.space(6)
+      visible: card.open && (card.dev.overridden || []).length > 0 && root.resetConfirmId === card.dev.id
+      Label {
+        anchors.verticalCenter: parent.verticalCenter
+        text: strings.t("reset.confirm")
       }
-
-      Dim {
-        width: parent.width
-        visible: card.dev.kind !== "touchpad" && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
-        text: strings.t("note.remap")
-      }
-
-      Dim {
-        width: parent.width
-        visible: card.dev.kind === "mouse" && card.dev.role === "pointer"
-        text: strings.t("note.dpi")
-      }
-
       Button {
-        visible: (card.dev.overridden || []).length > 0 && root.resetConfirmId !== card.dev.id
-        text: strings.t("action.reset")
+        id: resetYesButton
+        text: strings.t("reset.yes")
+        // Destructive look: the kit's "urgent" color, as ConfirmDialog uses it.
+        foreground: Commons.Color.urgent
+        bordered: true
         fontSize: Style.font.caption
-        onClicked: root.armResetConfirm(card.dev.id)
+        onClicked: {
+          var devId = card.dev.id
+          root.cancelResetConfirm()
+          root.resetKeys(devId, "")
+        }
       }
-
-      // First click only asks; Yes runs the reset, Cancel or 5 s of no answer
-      // puts the button back.
-      Row {
-        spacing: Style.space(6)
-        visible: (card.dev.overridden || []).length > 0 && root.resetConfirmId === card.dev.id
-        Label {
-          anchors.verticalCenter: parent.verticalCenter
-          text: strings.t("reset.confirm")
-        }
-        Button {
-          id: resetYesButton
-          text: strings.t("reset.yes")
-          // Destructive look: the kit's "urgent" color, as ConfirmDialog uses it.
-          foreground: Commons.Color.urgent
-          bordered: true
-          fontSize: Style.font.caption
-          onClicked: {
-            var devId = card.dev.id
-            root.cancelResetConfirm()
-            root.resetKeys(devId, "")
-          }
-        }
-        Button {
-          text: strings.t("reset.cancel")
-          fontSize: Style.font.caption
-          onClicked: root.cancelResetConfirm()
-        }
+      Button {
+        text: strings.t("reset.cancel")
+        fontSize: Style.font.caption
+        onClicked: root.cancelResetConfirm()
       }
     }
   }
