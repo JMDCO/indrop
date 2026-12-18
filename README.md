@@ -40,6 +40,8 @@ omarchy plugin update jmdco.indrop
 
 `omarchy update` updates Omarchy itself, but it does not update plugins installed from git. Run the command above afterwards to get the latest InDrop. It updates to the latest commit on `main`.
 
+See [CHANGELOG.md](CHANGELOG.md) or [GitHub Releases](https://github.com/JMDCO/indrop/releases) for what changed in each version.
+
 ## Why
 
 Omarchy sets one pointer speed for everything in `~/.config/hypr/input.lua`. That's fine with one mouse. With a trackpad, a fast gaming mouse and a Bluetooth travel mouse, one speed is wrong for at least two of them, and per-device settings in Hyprland mean looking up device names and editing Lua by hand. InDrop does that for you from the bar, one device at a time.
