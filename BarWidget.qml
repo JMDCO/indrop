@@ -1102,7 +1102,7 @@ BarWidget {
     owner: root
     open: root.popupOpen
     contentWidth: popup.fittedContentWidth(Style.space(360))
-    contentHeight: popup.fittedContentHeight(column.implicitHeight, Style.space(720))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Flickable {
       id: panelFlick
