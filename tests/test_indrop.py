@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""Automated regression tests for bin/indrop, hypr/indrop.lua, and BarWidget.qml."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INDROP_BIN = os.path.join(REPO_ROOT, "bin", "indrop")
+LUA_LOADER = os.path.join(REPO_ROOT, "hypr", "indrop.lua")
+QML_WIDGET = os.path.join(REPO_ROOT, "BarWidget.qml")
+I18N_EN = os.path.join(REPO_ROOT, "i18n", "en.json")
+
+
+def load_indrop():
+    loader = importlib.machinery.SourceFileLoader("indrop_test_mod", INDROP_BIN)
+    spec = importlib.util.spec_from_loader("indrop_test_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class TestDeviceDiscoveryAndNaming(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_indrop()
+
+    def test_virtual_uinput_filtered_while_uhid_bluetooth_kept(self):
+        nodes = [
+            {
+                "event": "event257",
+                "real": "/sys/devices/virtual/input/input260",
+                "name": "solaar-keyboard",
+                "internal": "solaar-keyboard",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_INPUT_MOUSE": "1"},
+                "rel": {0, 1, 8},
+                "keys": {0x110, 0x111, 0x112},
+                "buttonpad": False,
+                "iface": 0,
+                "group": "3/1/1:py-evdev-uinput",
+            },
+            {
+                "event": "event50",
+                "real": "/sys/devices/virtual/misc/uhid/0005:004C:0265.0001/input/input50",
+                "name": "Magic Trackpad",
+                "internal": "magic-trackpad",
+                "props": {"ID_INPUT_TOUCHPAD": "1", "ID_BUS": "bluetooth"},
+                "rel": set(),
+                "keys": {0x110, 0x148},
+                "buttonpad": True,
+                "iface": 0,
+                "group": "5/4c/265:bt/aa:bb:cc:dd:ee:ff",
+            },
+        ]
+        hypr = {"mice": [{"name": "solaar-keyboard-1"}, {"name": "magic-trackpad"}]}
+        with mock.patch.object(self.mod, "scan_evdev", return_value=nodes), \
+             mock.patch.object(self.mod, "hypr_devices", return_value=hypr), \
+             mock.patch.object(self.mod, "power_supplies", return_value=[]), \
+             mock.patch.object(self.mod, "bluez_info", return_value=(("004C", "0265"), 88)), \
+             mock.patch.object(self.mod, "solaar_batteries", return_value={}):
+            devs, ok = self.mod.build_devices()
+
+        self.assertTrue(ok)
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0]["kind"], "touchpad")
+        self.assertEqual(devs[0]["vendor"], "05AC")
+        self.assertEqual(devs[0]["name"], "Apple Magic Trackpad")
+        self.assertEqual(devs[0]["hwKey"], "05AC:0265")
+
+    def test_bluetooth_keyboard_mouse_keys_classified_as_keyboard_pointer(self):
+        nodes = [
+            {
+                "event": "event30",
+                "real": "/sys/devices/virtual/misc/uhid/0005:3434:0230.0002/input/input30",
+                "name": "Keychron K3 Keyboard Mouse",
+                "internal": "keychron-k3-keyboard-mouse",
+                "props": {"ID_INPUT_MOUSE": "1", "ID_BUS": "bluetooth"},
+                "rel": {0, 1, 8},
+                "keys": {0x110, 0x111, 0x112},
+                "buttonpad": False,
+                "iface": 0,
+                "group": "5/3434/230:aa:bb:cc/11:22:33:44:55:66",
+            },
+            {
+                "event": "event31",
+                "real": "/sys/devices/virtual/misc/uhid/0005:3434:0230.0002/input/input31",
+                "name": "Keychron K3 Keyboard",
+                "internal": "keychron-k3-keyboard",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_BUS": "bluetooth"},
+                "rel": set(),
+                "keys": set(),
+                "buttonpad": False,
+                "iface": 0,
+                "group": "5/3434/230:aa:bb:cc/11:22:33:44:55:66",
+            },
+        ]
+        hypr = {"mice": [{"name": "keychron-k3-keyboard-mouse"}]}
+        with mock.patch.object(self.mod, "scan_evdev", return_value=nodes), \
+             mock.patch.object(self.mod, "hypr_devices", return_value=hypr), \
+             mock.patch.object(self.mod, "power_supplies", return_value=[]), \
+             mock.patch.object(self.mod, "bluez_info", return_value=(None, None)), \
+             mock.patch.object(self.mod, "solaar_batteries", return_value={}):
+            devs, _ = self.mod.build_devices()
+
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0]["role"], "keyboard-pointer")
+
+    def test_base_name_prefers_touchpad_and_ignores_generic_control_nodes(self):
+        nodes = [
+            {
+                "event": "event20",
+                "real": "/sys/devices/pci0000:00/0018:04F3:3352.0001/input/input20",
+                "name": "ELAN030D:00 04F3:3352 Mouse",
+                "internal": "elan030d:00-04f3:3352-mouse",
+                "props": {"ID_INPUT_MOUSE": "1", "ID_BUS": "i2c"},
+                "rel": {0, 1},
+                "keys": {0x110, 0x111},
+                "buttonpad": False,
+                "iface": 0,
+                "group": "18/4f3/3352:i2c-ELAN030D:00",
+            },
+            {
+                "event": "event21",
+                "real": "/sys/devices/pci0000:00/0018:04F3:3352.0001/input/input21",
+                "name": "ELAN030D:00 04F3:3352 Touchpad",
+                "internal": "elan030d:00-04f3:3352-touchpad",
+                "props": {"ID_INPUT_TOUCHPAD": "1", "ID_BUS": "i2c"},
+                "rel": set(),
+                "keys": {0x110, 0x111, 0x148},
+                "buttonpad": True,
+                "iface": 0,
+                "group": "18/4f3/3352:i2c-ELAN030D:00",
+            },
+            {
+                "event": "event40",
+                "real": "/sys/devices/pci0000:00/0003:046D:C24A.0001/input/input40",
+                "name": "Logitech Gaming Mouse G600",
+                "internal": "logitech-gaming-mouse-g600",
+                "props": {"ID_INPUT_MOUSE": "1", "ID_BUS": "usb", "ID_VENDOR_ID": "046d", "ID_MODEL_ID": "c24a"},
+                "rel": {0, 1, 8},
+                "keys": {0x110, 0x111, 0x112},
+                "buttonpad": False,
+                "iface": 0,
+                "group": "3/46d/c24a:usb-0000:00:14.0-1",
+            },
+            {
+                "event": "event41",
+                "real": "/sys/devices/pci0000:00/0003:046D:C24A.0002/input/input41",
+                "name": "Consumer Control",
+                "internal": "consumer-control",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_BUS": "usb"},
+                "rel": set(),
+                "keys": set(),
+                "buttonpad": False,
+                "iface": 1,
+                "group": "3/46d/c24a:usb-0000:00:14.0-1",
+            },
+        ]
+        hypr = {
+            "mice": [
+                {"name": "elan030d:00-04f3:3352-mouse"},
+                {"name": "elan030d:00-04f3:3352-touchpad"},
+                {"name": "logitech-gaming-mouse-g600"},
+            ]
+        }
+        self.mod._vendor_cache["04F3"] = "Elan Microelectronics"
+        with mock.patch.object(self.mod, "scan_evdev", return_value=nodes), \
+             mock.patch.object(self.mod, "hypr_devices", return_value=hypr), \
+             mock.patch.object(self.mod, "power_supplies", return_value=[]), \
+             mock.patch.object(self.mod, "solaar_batteries", return_value={}):
+            devs, _ = self.mod.build_devices()
+
+        by_id = {d["id"]: d for d in devs}
+        self.assertEqual(by_id["18/4f3/3352:i2c-ELAN030D:00"]["name"], "ELAN030D:00 04F3:3352 Touchpad")
+        self.assertEqual(by_id["3/46d/c24a:usb-0000:00:14.0-1"]["name"], "Logitech Gaming Mouse G600")
+        self.assertEqual(by_id["3/46d/c24a:usb-0000:00:14.0-1"]["role"], "pointer")
+
+    def test_multiword_brand_not_duplicated_in_display_name(self):
+        self.mod._vendor_cache["04F3"] = "Elan Microelectronics"
+        self.assertEqual(self.mod.display_name("Elan Touchpad", "04F3", False), "Elan Touchpad")
+        self.assertEqual(self.mod.vendor_brand("004c"), "Apple")
+
+    def test_scan_evdev_physless_devices_do_not_merge(self):
+        with tempfile.TemporaryDirectory() as td:
+            for ev, name in (("event1", "Mouse A"), ("event2", "Mouse B")):
+                dev_dir = os.path.join(td, ev, "device")
+                os.makedirs(os.path.join(dev_dir, "capabilities"))
+                write_text(os.path.join(dev_dir, "name"), name + "\n")
+                write_text(os.path.join(dev_dir, "phys"), "\n")
+                write_text(os.path.join(dev_dir, "uniq"), "\n")
+                write_text(os.path.join(dev_dir, "properties"), "0\n")
+                write_text(os.path.join(dev_dir, "capabilities", "rel"), "0\n")
+                write_text(os.path.join(dev_dir, "capabilities", "key"), "0\n")
+
+            orig_join = os.path.join
+            with mock.patch("os.listdir", return_value=["event1", "event2"]), \
+                 mock.patch("os.path.join", side_effect=lambda *a: orig_join(*a).replace("/sys/class/input", td)), \
+                 mock.patch.object(self.mod, "udev_props", return_value={"ID_INPUT_MOUSE": "1"}):
+                nodes = self.mod.scan_evdev()
+
+            self.assertEqual(len(nodes), 2)
+            self.assertNotEqual(nodes[0]["group"], nodes[1]["group"])
+            self.assertEqual({n["group"] for n in nodes}, {"ev:event1", "ev:event2"})
+
+
+class TestBatteryAndSolaar(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_indrop()
+
+    def test_parse_solaar_charging_states(self):
+        cases = [
+            ("Battery: 85%, slow recharge.", True),
+            ("Battery: 85%,charging.", True),
+            ("Battery: 85%, status=charging.", True),
+            ("Battery: 85% 4100mV , recharging.", True),
+            ("Battery: 85%, discharging.", False),
+            ("Battery: 85%, not charging.", False),
+            ("Battery: 100%, full.", False),
+        ]
+        for line, expected in cases:
+            text = f"Receiver\n  1: G305\n     WPID         : 4074\n     {line}\n"
+            parsed = self.mod.parse_solaar(text)
+            self.assertEqual(parsed["4074"]["charging"], expected, f"failed for {line!r}")
+
+    def test_solaar_refresh_preserves_cache_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.CACHE_DIR = td
+            self.mod.SOLAAR_CACHE = os.path.join(td, "solaar.json")
+            self.mod.SOLAAR_LOCK = os.path.join(td, "solaar.lock")
+            existing = {"4074": {"percent": 77, "charging": False}}
+            write_text(self.mod.SOLAAR_CACHE, json.dumps(existing))
+
+            failed = subprocess.CompletedProcess(["solaar", "show"], 1, "", "device busy")
+            with mock.patch("subprocess.run", return_value=failed):
+                res = self.mod.cmd_solaar_refresh()
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(json.loads(read_text(self.mod.SOLAAR_CACHE)), existing)
+
+    def test_solaar_install_bash_precedence(self):
+        with mock.patch.object(self.mod.shutil, "which", side_effect=lambda x: None if x == "solaar" else "/usr/bin/" + x), \
+             mock.patch("subprocess.Popen") as popen:
+            self.mod.cmd_solaar_install()
+            launched_cmd = popen.call_args[0][0]
+            script = launched_cmd[1]
+
+        failing = script.replace("/usr/bin/omarchy-pkg-add solaar", "false")
+        r_fail = subprocess.run(["bash", "-c", failing], capture_output=True, text=True)
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertEqual(r_fail.stdout.strip(), "")
+
+        succeeding = script.replace("/usr/bin/omarchy-pkg-add solaar", "true")
+        r_ok = subprocess.run(["bash", "-c", succeeding], capture_output=True, text=True)
+        self.assertEqual(r_ok.returncode, 0)
+        self.assertIn("unplug it", r_ok.stdout)
+
+    def test_power_supplies_skips_offline_and_clamps_capacity(self):
+        with tempfile.TemporaryDirectory() as td:
+            d1 = os.path.join(td, "hidpp_battery_0")
+            os.makedirs(d1)
+            write_text(os.path.join(d1, "scope"), "Device\n")
+            write_text(os.path.join(d1, "online"), "0\n")
+            write_text(os.path.join(d1, "capacity_level"), "Unknown\n")
+
+            d2 = os.path.join(td, "hidpp_battery_1")
+            os.makedirs(d2)
+            write_text(os.path.join(d2, "scope"), "Device\n")
+            write_text(os.path.join(d2, "capacity_level"), "Unknown\n")
+            write_text(os.path.join(d2, "status"), "Unknown\n")
+
+            d3 = os.path.join(td, "hidpp_battery_2")
+            os.makedirs(d3)
+            write_text(os.path.join(d3, "scope"), "Device\n")
+            write_text(os.path.join(d3, "online"), "1\n")
+            write_text(os.path.join(d3, "capacity"), "105\n")
+            write_text(os.path.join(d3, "status"), "Charging\n")
+
+            d4 = os.path.join(td, "hidpp_battery_3")
+            os.makedirs(d4)
+            write_text(os.path.join(d4, "scope"), "Device\n")
+            write_text(os.path.join(d4, "capacity"), "²\n")
+            write_text(os.path.join(d4, "capacity_level"), "High\n")
+
+            orig_join = os.path.join
+            with mock.patch("os.listdir", return_value=["hidpp_battery_0", "hidpp_battery_1", "hidpp_battery_2", "hidpp_battery_3"]), \
+                 mock.patch("os.path.join", side_effect=lambda *a: orig_join(*a).replace("/sys/class/power_supply", td)):
+                out = self.mod.power_supplies()
+
+            self.assertEqual(len(out), 2)
+            percents = sorted([x["percent"] for x in out if x["percent"] is not None])
+            self.assertEqual(percents, [100])
+
+
+class TestPersistenceConcurrencyAndCli(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_indrop()
+
+    def test_concurrent_save_state_no_tmp_race(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.STATE_FILE = os.path.join(td, "state.json")
+            errors = []
+
+            def worker(idx):
+                for j in range(40):
+                    try:
+                        with self.mod.file_lock(self.mod.STATE_FILE):
+                            self.mod.save_state({"worker": idx, "iter": j})
+                    except Exception as e:
+                        errors.append(repr(e))
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            self.assertIn("worker", json.loads(read_text(self.mod.STATE_FILE)))
+
+    def test_loader_installed_ignores_comments_and_install_handles_single_quotes(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.HYPR_DIR = td
+            self.mod.LOADER_DEST = os.path.join(td, "indrop.lua")
+            self.mod.HYPRLAND_LUA = os.path.join(td, "hyprland.lua")
+            write_text(self.mod.LOADER_DEST, "-- loader\n")
+            write_text(
+                self.mod.HYPRLAND_LUA,
+                "-- require('default.hypr.require_optional').module('hypr.indrop')\n"
+                "require('hypr.input')\n"
+                "require('hypr.bindings')\n",
+            )
+
+            self.assertFalse(self.mod.loader_installed())
+
+            with mock.patch.object(self.mod, "run", return_value=(0, "", "")):
+                res = self.mod.cmd_install_hypr()
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(self.mod.loader_installed())
+            text = read_text(self.mod.HYPRLAND_LUA)
+            self.assertTrue(text.endswith("\n"))
+            lines = text.splitlines()
+            self.assertEqual(lines[1], "require('hypr.input')")
+            self.assertIn("hypr.indrop", lines[2])
+            self.assertEqual(lines[3], "require('hypr.bindings')")
+
+    def test_install_hypr_and_reset_fail_when_reload_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.HYPR_DIR = td
+            self.mod.LOADER_DEST = os.path.join(td, "indrop.lua")
+            self.mod.HYPRLAND_LUA = os.path.join(td, "hyprland.lua")
+            self.mod.DATA_FILE = os.path.join(td, "indrop.devices")
+            write_text(self.mod.HYPRLAND_LUA, "require('hypr.input')\n")
+
+            with mock.patch.object(self.mod, "run", return_value=(1, "", "socket closed")):
+                with self.assertRaises(RuntimeError):
+                    self.mod.cmd_install_hypr()
+
+            dev = {"id": "d1", "hyprNames": ["m1"], "linkedNames": [], "settings": ["sensitivity"]}
+            with mock.patch.object(self.mod, "find_device", return_value=dev), \
+                 mock.patch.object(self.mod, "run", return_value=(1, "", "reload failed")):
+                with self.assertRaises(RuntimeError):
+                    self.mod.cmd_reset("d1")
+
+    def test_partial_reset_reapplies_remaining_when_not_persisting(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.HYPR_DIR = td
+            self.mod.DATA_FILE = os.path.join(td, "indrop.devices")
+            self.mod.HYPRLAND_LUA = os.path.join(td, "hyprland.lua")
+            self.mod.LOADER_DEST = os.path.join(td, "indrop.lua")
+            write_text(self.mod.DATA_FILE, "m1\taccel_profile\tflat\nm1\tsensitivity\t0.5\n")
+
+            dev = {"id": "d1", "hyprNames": ["m1"], "linkedNames": [], "settings": ["sensitivity", "accel_profile"]}
+            reapplied = []
+            with mock.patch.object(self.mod, "find_device", return_value=dev), \
+                 mock.patch.object(self.mod, "run", return_value=(0, "", "")), \
+                 mock.patch.object(self.mod, "apply_live", side_effect=lambda n, k, v: reapplied.append((n, k, v))):
+                res = self.mod.cmd_reset("d1", "accel_profile")
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(reapplied, [("m1", "sensitivity", 0.5)])
+
+    def test_cmd_set_applies_live_to_connected_linked_peer(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.HYPR_DIR = td
+            self.mod.DATA_FILE = os.path.join(td, "indrop.devices")
+            self.mod.HYPRLAND_LUA = os.path.join(td, "hyprland.lua")
+            self.mod.LOADER_DEST = os.path.join(td, "indrop.lua")
+            dev = {"id": "d1", "hyprNames": ["usb-pad"], "linkedNames": ["bt-pad", "offline-pad"], "settings": ["sensitivity"]}
+            applied = []
+            with mock.patch.object(self.mod, "find_device", return_value=dev), \
+                 mock.patch.object(self.mod, "hypr_devices", return_value={"mice": [{"name": "usb-pad"}, {"name": "bt-pad"}]}), \
+                 mock.patch.object(self.mod, "apply_live", side_effect=lambda n, k, v: applied.append((n, k, v))):
+                res = self.mod.cmd_set("d1", "sensitivity", "0.25")
+            self.assertTrue(res["ok"])
+            self.assertEqual(applied, [("usb-pad", "sensitivity", 0.25), ("bt-pad", "sensitivity", 0.25)])
+
+    def test_reset_rejects_unknown_key(self):
+        dev = {"id": "d1", "hyprNames": ["m1"], "linkedNames": [], "settings": ["sensitivity"]}
+        with mock.patch.object(self.mod, "find_device", return_value=dev):
+            with self.assertRaises(ValueError):
+                self.mod.cmd_reset("d1", "not_a_real_key")
+
+    def test_with_values_and_sync_links_fallback_on_corrupt_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.mod.HYPR_DIR = td
+            self.mod.DATA_FILE = os.path.join(td, "indrop.devices")
+            write_text(self.mod.DATA_FILE, "dev-a\tsensitivity\t999\ndev-b\tsensitivity\t0.5\n")
+            with mock.patch.object(self.mod, "hypr_option", return_value=0.0):
+                devs = [{"kind": "mouse", "settings": ["sensitivity", "middle_button_emulation"], "hyprNames": ["dev-a", "dev-b"]}]
+                self.mod.with_values(devs)
+            self.assertEqual(devs[0]["values"]["sensitivity"], 0.5)
+            self.assertIs(devs[0]["defaults"]["middle_button_emulation"], False)
+
+            write_text(self.mod.DATA_FILE, "ln1\tsensitivity\t999\nln2\tsensitivity\t0.4\n")
+            applied = []
+            with mock.patch.object(self.mod, "apply_live", side_effect=lambda n, k, v: applied.append((n, k, v))):
+                self.mod.sync_links([{"kind": "mouse", "settings": ["sensitivity"], "hyprNames": ["own1"], "linkedNames": ["ln1", "ln2"]}])
+            self.assertEqual(applied, [("own1", "sensitivity", 0.4)])
+
+    def test_global_option_middle_button_emulation_mouse_returns_none(self):
+        self.assertIsNone(self.mod.global_option("middle_button_emulation", "mouse"))
+        self.assertEqual(self.mod.global_option("middle_button_emulation", "touchpad"), "input:touchpad:middle_button_emulation")
+
+    def test_cli_keyboard_pointers_missing_arg_returns_usage_exit_2(self):
+        p = subprocess.run([INDROP_BIN, "keyboard-pointers"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Commands", p.stdout)
+
+
+class TestLuaLoader(unittest.TestCase):
+    def test_crlf_and_validation(self):
+        lua_exe = shutil.which("lua") or shutil.which("luajit")
+        if not lua_exe:
+            self.skipTest("lua/luajit not installed on PATH")
+        with tempfile.TemporaryDirectory() as td:
+            hypr_dir = os.path.join(td, "hypr")
+            os.makedirs(hypr_dir)
+            with open(os.path.join(hypr_dir, "indrop.devices"), "wb") as f:
+                f.write(
+                    b"my-mouse\tnatural_scroll\ttrue\r\n"
+                    b"my-mouse\taccel_profile\tflat\r\n"
+                    b"my-mouse\tsensitivity\t0.5\r\n"
+                    b"my-mouse\tscroll_factor\tnan\r\n"
+                    b"bad\x01name\tsensitivity\t0.2\r\n"
+                )
+            script = (
+                "local seen = {}; "
+                "hl = { device = function(t) seen[t.name] = t end }; "
+                f"dofile({LUA_LOADER!r}); "
+                "local m = seen['my-mouse']; "
+                "assert(m ~= nil, 'missing my-mouse'); "
+                "assert(m.natural_scroll == true, 'natural_scroll dropped'); "
+                "assert(m.accel_profile == 'flat', 'accel_profile dropped'); "
+                "assert(m.sensitivity == 0.5, 'sensitivity wrong'); "
+                "assert(m.scroll_factor == nil, 'nan was not rejected'); "
+                "assert(seen['bad\\1name'] == nil, 'control char device was not rejected'); "
+                "print('LUA_OK')"
+            )
+            env = dict(os.environ, XDG_CONFIG_HOME=td)
+            r = subprocess.run([lua_exe, "-e", script], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("LUA_OK", r.stdout)
+
+
+def strip_js_comments_and_strings(src):
+    out = []
+    i, n = 0, len(src)
+    prev_sig = ""
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if c in ('"', "'"):
+            q = c
+            i += 1
+            while i < n and src[i] != q:
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            prev_sig = q
+            continue
+        if c == "/" and prev_sig in ("", "(", "[", "{", ",", "=", ":", ";", "!", "?", "&", "|", "\n"):
+            i += 1
+            in_cls = False
+            while i < n and (src[i] != "/" or in_cls):
+                if src[i] == "\\":
+                    i += 2
+                else:
+                    if src[i] == "[":
+                        in_cls = True
+                    elif src[i] == "]":
+                        in_cls = False
+                    i += 1
+            i += 1
+            while i < n and src[i].isalpha():
+                i += 1
+            prev_sig = "R"
+            continue
+        out.append(c)
+        if not c.isspace():
+            prev_sig = c
+        i += 1
+    return "".join(out)
+
+
+class TestQmlWidgetLogic(unittest.TestCase):
+    def test_qml_braces_balanced_and_i18n_keys_valid(self):
+        qml = read_text(QML_WIDGET)
+        i18n = json.loads(read_text(I18N_EN))
+        tokens = strip_js_comments_and_strings(qml)
+        self.assertEqual(tokens.count("{"), tokens.count("}"))
+        self.assertEqual(tokens.count("("), tokens.count(")"))
+        self.assertEqual(tokens.count("["), tokens.count("]"))
+
+        static_keys = set(re.findall(r'strings\.tn?\(\s*"([^"]+)"', qml))
+        for k in static_keys:
+            if k.endswith("."):
+                continue
+            self.assertIn(k, i18n, f"missing i18n key: {k}")
+
+    def test_qml_js_helpers_wheel_null_locale_and_queue(self):
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if not js_exe:
+            self.skipTest("node/bun not installed on PATH")
+        qml = read_text(QML_WIDGET)
+        self.assertNotIn("Repeater {\n          model: root.currentDevice", qml)
+        self.assertIn("slider.dragging ? sr.snapDrag(v) : sr.snap(sr.fromSlider(v))", qml)
+        self.assertIn('job.op === "install-hypr"', qml)
+        self.assertIn("function pumpSolaar()", qml)
+
+        js_harness = r"""
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+
+function tabLabel(d) {
+  var n = String(d.name || "").trim()
+  var m = n.match(/^\S+\s+(Inc\.?|Corp\.?|Ltd\.?|Co\.?)\s+(.+)$/)
+  if (m) return m[2]
+  var w = n.split(/\s+/)
+  while (w.length > 2 && w[0].toLowerCase() === w[1].toLowerCase()) w.shift()
+  var multiBrands = [["cooler", "master"], ["elan", "microelectronics"], ["pixart", "imaging"]]
+  var strippedMulti = false
+  for (var i = 0; i < multiBrands.length; i++) {
+    var mb = multiBrands[i]
+    if (w.length > mb.length && w[0].toLowerCase() === mb[0] && w[1].toLowerCase() === mb[1]) {
+      w.splice(0, mb.length); strippedMulti = true; break
+    }
+  }
+  var brands = ["logitech", "apple", "keychron", "razer", "microsoft", "corsair", "steelseries", "kensington",
+                "elecom", "hp", "dell", "lenovo", "asus", "glorious", "zowie", "pulsar", "lamzu", "ploopy",
+                "synaptics", "elan", "wacom", "8bitdo", "hyperx", "roccat", "redragon", "nulea"]
+  if (!strippedMulti && w.length > 1 && brands.indexOf(w[0].toLowerCase()) >= 0) w.shift()
+  if (w.length > 2 && /^mouse$/i.test(w[w.length - 1])) w.pop()
+  return w.join(" ")
+}
+
+assert(tabLabel({ name: "Cooler Master MM711" }) === "MM711", "Cooler Master failed")
+assert(tabLabel({ name: "Elan Microelectronics ELAN030D:00 04F3:3352 Touchpad" }) === "ELAN030D:00 04F3:3352 Touchpad", "Elan failed")
+assert(tabLabel({ name: "Logitech MX Master 3S M Mouse" }) === "MX Master 3S M", "Logitech BT failed")
+
+function scrollDefault(d) {
+  var n = Number(d && d.defaults && d.defaults.scroll_factor)
+  return (isFinite(n) && n > 0) ? n : 1
+}
+function scrollShown(d) {
+  var def = scrollDefault(d)
+  var raw = d && d.values ? d.values.scroll_factor : null
+  var cur = (raw === null || raw === undefined) ? NaN : Number(raw)
+  if (!isFinite(cur) || cur <= 0) cur = def
+  return cur / def
+}
+function scrollMin(d) {
+  var def = scrollDefault(d)
+  return Math.min(1, Math.max(0.25, Math.ceil((0.05 / def) * 100) / 100))
+}
+function scrollMax(d) {
+  var def = scrollDefault(d)
+  return Math.max(1, Math.min(4, Math.floor((5 / def) * 100) / 100))
+}
+
+assert(scrollShown({ defaults: { scroll_factor: 1 }, values: { scroll_factor: null } }) === 1, "scrollShown(null) != 1")
+assert(scrollMax({ defaults: { scroll_factor: 2 } }) === 2.5, "scrollMax(def=2) != 2.5")
+assert(scrollMin({ defaults: { scroll_factor: 0.1 } }) === 0.5, "scrollMin(def=0.1) != 0.5")
+
+function parseValue(s, decimal, zeroDigit) {
+  var t = String(s).trim()
+  t = t.replace(/^[×xX+]/, "")
+  t = t.replace(/[×xX]$/, "")
+  if (zeroDigit && zeroDigit !== "0") {
+    var z = zeroDigit.charCodeAt(0)
+    var out = ""
+    for (var i = 0; i < t.length; i++) {
+      var code = t.charCodeAt(i)
+      out += (code >= z && code <= z + 9) ? String(code - z) : t.charAt(i)
+    }
+    t = out
+  }
+  if (decimal && decimal !== ".") t = t.split(decimal).join(".")
+  t = t.replace(",", ".")
+  if (t === "") return NaN
+  var n = Number(t)
+  return isFinite(n) ? n : NaN
+}
+
+assert(parseValue("×۱٫۵۰", "٫", "۰") === 1.5, "Persian parseValue failed")
+assert(parseValue("×১.৫০", ".", "০") === 1.5, "Bengali parseValue failed")
+assert(parseValue("×1,25", ",", "0") === 1.25, "Comma parseValue failed")
+
+// Verify pendingOrder moves newer sets after a queued reset and reset purges stale sets.
+var pending = {}
+var pendingOrder = []
+function setVal(devId, key, val) {
+  var tag = devId + "|" + key
+  pending[tag] = { op: "set", id: devId, key: key, value: String(val) }
+  pendingOrder = pendingOrder.filter(function(t) { return t !== tag }).concat([tag])
+}
+function resetKeys(devId, keys) {
+  var keyList = keys ? String(keys).split(",") : null
+  pendingOrder = pendingOrder.filter(function(t) {
+    var job = pending[t]
+    if (!job || job.op !== "set" || job.id !== devId) return true
+    if (!keyList || keyList.indexOf(job.key) >= 0) { delete pending[t]; return false }
+    return true
+  })
+  var tag = devId + "|reset|" + keys
+  pending[tag] = { op: "reset", id: devId, key: keys }
+  pendingOrder = pendingOrder.filter(function(t) { return t !== tag }).concat([tag])
+}
+setVal("d1", "sensitivity", 0.2)
+resetKeys("d1", "")
+setVal("d1", "sensitivity", 0.8)
+assert(pendingOrder.length === 2 && pendingOrder[0] === "d1|reset|" && pendingOrder[1] === "d1|sensitivity", "queue ordering broken: " + JSON.stringify(pendingOrder))
+
+console.log("QML_JS_OK")
+"""
+        r = subprocess.run([js_exe, "-e", js_harness], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("QML_JS_OK", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

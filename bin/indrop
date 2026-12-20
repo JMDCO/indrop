@@ -20,13 +20,16 @@ they are never interpolated into shell commands, and are escaped as Lua strings
 Errors are appended to ~/.local/state/indrop/indrop.log (capped, device names and
 addresses scrubbed). `indrop report` never includes device names either.
 """
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -72,11 +75,14 @@ KEYS = {
 }
 
 # Global option each per-device key falls back to, by device kind.
+# Returns None when Hyprland has no global option for this key+kind.
 def global_option(key, kind):
     touch_keys = {"natural_scroll", "scroll_factor", "tap_to_click", "clickfinger_behavior",
                   "disable_while_typing", "drag_lock", "tap_and_drag", "middle_button_emulation"}
     if kind == "touchpad" and key in touch_keys:
         return "input:touchpad:" + key
+    if key == "middle_button_emulation":
+        return None
     return "input:" + key
 
 BTN_NAMES = {0x110: "left", 0x111: "right", 0x112: "middle", 0x113: "side", 0x114: "extra",
@@ -87,6 +93,44 @@ BTN_LABELS = {"left": "Left", "right": "Right", "middle": "Middle",
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI, REL_HWHEEL_HI = 0, 1, 6, 8, 11, 12
 KEYBOARD_HINT = re.compile(r"\bkeyboard\b|\bkeeb\b|\bkbd\b", re.I)
 POINTER_HINT = re.compile(r"mouse|trackball|track ?pad|touch ?pad|trackpoint|pointing|pointer|stick|nub", re.I)
+GENERIC_NODE_NAME = re.compile(r"^(?:consumer|system)\s+control$", re.I)
+HID_BT_BUS = re.compile(r"/0005:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/")
+VIRTUAL_INPUT_PREFIX = "/sys/devices/virtual/input/"
+
+
+@contextlib.contextmanager
+def file_lock(path):
+    """Advisory exclusive lock around read-modify-write state/data operations."""
+    lock_path = path + ".lock"
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def atomic_write(path, content):
+    """Write content to a unique temp file in the same directory and atomically replace path."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def run(cmd, timeout=3):
@@ -218,6 +262,11 @@ def scan_evdev():
             continue
         sysdev = os.path.join(base, e)
         dev = os.path.join(sysdev, "device")
+        real = os.path.realpath(dev)
+        # Skip synthetic uinput virtual devices (e.g. solaar-keyboard, ydotoold) while
+        # preserving Bluetooth UHID pointers under /sys/devices/virtual/misc/uhid/.
+        if real.startswith(VIRTUAL_INPUT_PREFIX):
+            continue
         name = read(os.path.join(dev, "name"))
         remember_names(name, internal_name(name))
         props = udev_props(sysdev)
@@ -229,9 +278,15 @@ def scan_evdev():
             inprops = 0
         path = props.get("ID_PATH", "")
         m = re.search(r":1\.(\d+)$", path)
+        phys = read(os.path.join(dev, "phys"))
+        uniq = read(os.path.join(dev, "uniq"))
+        is_bt = props.get("ID_BUS") == "bluetooth" or bool(HID_BT_BUS.search(real + "/"))
+        base_group = props.get("LIBINPUT_DEVICE_GROUP") or (
+            (props.get("ID_BUS", "") + ":" + phys) if phys else ("ev:" + e)
+        )
         nodes.append({
             "event": e,
-            "real": os.path.realpath(dev),
+            "real": real,
             "name": name,
             "internal": internal_name(name),
             "props": props,
@@ -241,8 +296,7 @@ def scan_evdev():
             "iface": int(m.group(1)) if m else 0,
             # Bluetooth devices share the adapter's address in phys (and so in libinput's group);
             # add the device's own address so two paired mice don't merge into one.
-            "group": (props.get("LIBINPUT_DEVICE_GROUP") or (props.get("ID_BUS", "") + ":" + read(os.path.join(dev, "phys"))))
-                     + (("/" + read(os.path.join(dev, "uniq")).lower()) if props.get("ID_BUS") == "bluetooth" and read(os.path.join(dev, "uniq")) else ""),
+            "group": base_group + (("/" + uniq.lower()) if is_bt and uniq else ""),
         })
     return nodes
 
@@ -259,14 +313,21 @@ def power_supplies():
         d = os.path.join(base, e)
         if read(os.path.join(d, "scope")).lower() != "device" and not e.startswith(("hidpp", "hid-")):
             continue
+        if read(os.path.join(d, "present")) == "0" or read(os.path.join(d, "online")) == "0":
+            continue
         real = os.path.realpath(d)
         owner = real.rsplit("/power_supply/", 1)[0]
         cap = read(os.path.join(d, "capacity"))
+        percent = min(100, int(cap)) if (cap.isascii() and cap.isdigit()) else None
+        level = read(os.path.join(d, "capacity_level"))
+        status = read(os.path.join(d, "status"))
+        if percent is None and level.lower() in ("", "unknown") and status.lower() in ("", "unknown"):
+            continue
         out.append({
             "owner": owner,
-            "percent": int(cap) if cap.isdigit() else None,
-            "level": read(os.path.join(d, "capacity_level")),
-            "charging": read(os.path.join(d, "status")) == "Charging",
+            "percent": percent,
+            "level": level,
+            "charging": status == "Charging",
         })
     return out
 
@@ -280,11 +341,7 @@ def load_state():
 
 
 def save_state(state):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f)
-    os.replace(tmp, STATE_FILE)
+    atomic_write(STATE_FILE, json.dumps(state))
 
 
 # Bluetooth SIG company ids that a maker uses in place of its USB vendor id.
@@ -299,52 +356,54 @@ def hw_key(vendor, pid):
 def update_links(devices):
     """Remember every Hyprland name seen per hardware id, so a mouse that shows a
     different name over USB and Bluetooth shares one set of settings."""
-    state = load_state()
-    links = state.get("links", {})
-    changed = False
-    for d in devices:
-        k = d.get("hwKey")
-        if not k:
-            continue
-        names = set(links.get(k, []))
-        if not set(d["hyprNames"]) <= names:
-            links[k] = sorted(names | set(d["hyprNames"]))
-            changed = True
-        d["linkedNames"] = [n for n in links.get(k, []) if n not in d["hyprNames"]]
-    if changed:
-        state["links"] = links
-        save_state(state)
+    with file_lock(STATE_FILE):
+        state = load_state()
+        links = state.get("links", {})
+        changed = False
+        for d in devices:
+            k = d.get("hwKey")
+            if not k:
+                continue
+            names = set(links.get(k, []))
+            if not set(d["hyprNames"]) <= names:
+                links[k] = sorted(names | set(d["hyprNames"]))
+                changed = True
+            d["linkedNames"] = [n for n in links.get(k, []) if n not in d["hyprNames"]]
+        if changed:
+            state["links"] = links
+            save_state(state)
     return devices
 
 
 def sync_links(devices):
     """Copy settings saved under a linked name onto this connection's names and apply them."""
-    data = load_data()
-    changed = False
-    for d in devices:
-        linked = d.get("linkedNames") or []
-        if not linked:
-            continue
-        own = {}
-        for hn in d["hyprNames"]:
-            for k, v in data.get(hn, {}).items():
-                own.setdefault(k, v)
-        for ln in linked:
-            for k, v in data.get(ln, {}).items():
-                if k in own or k not in d["settings"]:
-                    continue
-                own[k] = v
-                try:
-                    value = coerce(k, v)
+    with file_lock(DATA_FILE):
+        data = load_data()
+        changed = False
+        for d in devices:
+            linked = d.get("linkedNames") or []
+            if not linked:
+                continue
+            own = {}
+            for hn in d["hyprNames"]:
+                for k, v in data.get(hn, {}).items():
+                    own.setdefault(k, v)
+            for ln in linked:
+                for k, v in data.get(ln, {}).items():
+                    if k in own or k not in d["settings"]:
+                        continue
+                    try:
+                        value = coerce(k, v)
+                        for hn in d["hyprNames"]:
+                            apply_live(hn, k, value)
+                    except (ValueError, RuntimeError):
+                        continue
+                    own[k] = v
                     for hn in d["hyprNames"]:
-                        apply_live(hn, k, value)
-                except (ValueError, RuntimeError):
-                    continue
-                for hn in d["hyprNames"]:
-                    data.setdefault(hn, {})[k] = v
-                changed = True
-    if changed:
-        save_data(data)
+                        data.setdefault(hn, {})[k] = v
+                    changed = True
+        if changed:
+            save_data(data)
     return devices
 
 
@@ -367,9 +426,10 @@ def parse_solaar(text):
         bm = re.search(r"Battery:\s*(?:\d+\s*mV,\s*)?(\d{1,3})%([^\n]*)", t)
         if m and bm:
             rest = bm.group(2).lower()
+            charging = bool(re.search(r"\b(?:re)?charg(?:ing|e)\b", rest)) and "not charging" not in rest
             out[m.group(1).upper()] = {
                 "percent": min(100, int(bm.group(1))),
-                "charging": "recharging" in rest or (" charging" in rest and "discharging" not in rest),
+                "charging": charging,
             }
     return out
 
@@ -386,8 +446,15 @@ def solaar_batteries():
     except (OSError, ValueError):
         pass
     if age is None or age > SOLAAR_TTL:
+        busy = False
         try:
-            busy = time.time() - os.path.getmtime(SOLAAR_LOCK) < 30
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(SOLAAR_LOCK, "a+", encoding="utf-8") as lf:
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    busy = True
         except OSError:
             busy = False
         if not busy:
@@ -399,30 +466,55 @@ def solaar_batteries():
 
 def cmd_solaar_refresh():
     os.makedirs(CACHE_DIR, exist_ok=True)
-    open(SOLAAR_LOCK, "w").close()
-    try:
-        r = subprocess.run(["solaar", "show"], capture_output=True, text=True, timeout=25)
-        data = parse_solaar(r.stdout)
-        tmp = SOLAAR_CACHE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, SOLAAR_CACHE)
-    finally:
+    with open(SOLAAR_LOCK, "a+", encoding="utf-8") as lf:
         try:
-            os.remove(SOLAAR_LOCK)
-        except OSError:
-            pass
-    return {"ok": True, "devices": len(data)}
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": True, "busy": True}
+        try:
+            try:
+                r = subprocess.run(["solaar", "show"], capture_output=True, text=True, timeout=25)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log("solaar-refresh", "solaar show failed: " + str(e))
+                if os.path.exists(SOLAAR_CACHE):
+                    os.utime(SOLAAR_CACHE, None)
+                return {"ok": False, "error": str(e)[:200]}
+            if r.returncode != 0:
+                log("solaar-refresh", "solaar show failed: " + (r.stderr or r.stdout or f"exit {r.returncode}"))
+                # Back off without wiping last good battery readings if a cache exists.
+                if os.path.exists(SOLAAR_CACHE):
+                    os.utime(SOLAAR_CACHE, None)
+                else:
+                    atomic_write(SOLAAR_CACHE, "{}")
+                return {"ok": False, "error": (r.stderr or f"solaar exited {r.returncode}").strip()[:200]}
+            data = parse_solaar(r.stdout)
+            atomic_write(SOLAAR_CACHE, json.dumps(data))
+            return {"ok": True, "devices": len(data)}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def which_omarchy(name):
+    exe = shutil.which(name)
+    if not exe and name.startswith("omarchy-"):
+        alt = os.path.join("/usr/share/omarchy/bin", name)
+        exe = alt if os.path.exists(alt) else None
+    return exe
 
 
 def cmd_solaar_install():
     if shutil.which("solaar"):
         return {"ok": True, "installed": True}
-    note = "echo; echo 'If a Logitech receiver is plugged in, unplug it and plug it back in so InDrop can read exact battery levels.'"
-    if shutil.which("omarchy-launch-floating-terminal-with-presentation") and shutil.which("omarchy-pkg-add"):
-        cmd = ["omarchy-launch-floating-terminal-with-presentation", "omarchy-pkg-add solaar && " + note]
+    note = "{ echo; echo 'If a Logitech receiver is plugged in, unplug it and plug it back in so InDrop can read exact battery levels.'; }"
+    launcher = which_omarchy("omarchy-launch-floating-terminal-with-presentation")
+    pkg_add = which_omarchy("omarchy-pkg-add")
+    if launcher and pkg_add:
+        cmd = [launcher, f"{pkg_add} solaar && {note}"]
     else:
-        cmd = ["xdg-terminal-exec", "-e", "bash", "-c", "sudo pacman -S --needed solaar && " + note + "; read -rp 'Press Enter to close'"]
+        term = shutil.which("xdg-terminal-exec")
+        if not term:
+            raise RuntimeError("no terminal launcher found (omarchy-launch-floating-terminal-with-presentation or xdg-terminal-exec)")
+        cmd = [term, "-e", "bash", "-c", "sudo pacman -S --needed solaar && " + note + "; read -rp 'Press Enter to close'"]
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "launched": True}
@@ -431,16 +523,18 @@ def cmd_solaar_install():
 def cmd_keyboard_pointers(mode):
     if mode not in ("show", "hide"):
         raise ValueError("expected show or hide")
-    state = load_state()
-    state["showKeyboardPointers"] = mode == "show"
-    save_state(state)
+    with file_lock(STATE_FILE):
+        state = load_state()
+        state["showKeyboardPointers"] = mode == "show"
+        save_state(state)
     return {"ok": True, "showKeyboardPointers": mode == "show"}
 
 
 def cmd_solaar_dismiss():
-    state = load_state()
-    state["solaarPromptDismissed"] = True
-    save_state(state)
+    with file_lock(STATE_FILE):
+        state = load_state()
+        state["solaarPromptDismissed"] = True
+        save_state(state)
     return {"ok": True}
 
 
@@ -471,6 +565,7 @@ def vendor_brand(vendor):
     """Short brand for a USB vendor id: our tidy table first, then the system hardware database."""
     if not vendor:
         return ""
+    vendor = BT_VENDOR_ALIASES.get(vendor.upper(), vendor.upper())
     if vendor in BRANDS:
         return BRANDS[vendor]
     if vendor not in _vendor_cache:
@@ -495,8 +590,17 @@ def display_name(name, vendor, bluetooth):
     if bluetooth and len(w) > 2 and w[-1].lower() == "mouse":
         w.pop()
     brand = vendor_brand(vendor)
-    if brand and w and not any(x.lower().rstrip(".") in (brand.lower(), "logi", brand.lower() + " inc") for x in w):
-        w.insert(0, brand)
+    if brand and w:
+        bl = brand.lower()
+        first_word = bl.split()[0]
+        joined = " ".join(w).lower()
+        already_named = (
+            bl in joined
+            or any(x.lower().rstrip(".") in (bl, first_word, "logi", bl + " inc") for x in w)
+            or (len(first_word) >= 4 and w[0].lower().startswith(first_word))
+        )
+        if not already_named:
+            w.insert(0, brand)
     return " ".join(w) or name
 
 
@@ -569,15 +673,21 @@ def load_data():
 
 
 def save_data(data):
-    os.makedirs(HYPR_DIR, exist_ok=True)
-    tmp = DATA_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# InDrop per-device pointer settings: device<TAB>key<TAB>value.\n")
-        f.write("# Plain data, read by indrop.lua. Edit with the InDrop bar widget.\n")
-        for name in sorted(data):
-            for key in sorted(data[name]):
-                f.write(f"{name}\t{key}\t{data[name][key]}\n")
-    os.replace(tmp, DATA_FILE)
+    lines = [
+        "# InDrop per-device pointer settings: device<TAB>key<TAB>value.\n",
+        "# Plain data, read by indrop.lua. Edit with the InDrop bar widget.\n",
+    ]
+    for name in sorted(data):
+        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+            continue
+        for key in sorted(data[name]):
+            if key not in KEYS:
+                continue
+            val = str(data[name][key])
+            if any(c in val for c in ("\t", "\n", "\r")):
+                continue
+            lines.append(f"{name}\t{key}\t{val}\n")
+    atomic_write(DATA_FILE, "".join(lines))
 
 
 def coerce(key, raw):
@@ -638,8 +748,21 @@ def apply_live(name, key, value):
         raise RuntimeError(text or "hyprctl eval failed")
 
 
+def choose_base_name(members, pointers, main, kind):
+    """Pick the clearest product name from a device's evdev nodes.
+    For touchpads/trackpoints/trackballs, prefer the matching pointer node so a
+    shorter companion '... Mouse' node does not misname a touchpad. Ignore generic
+    non-pointer companion names such as 'Consumer Control' or 'System Control'."""
+    if kind != "mouse":
+        kind_names = [n["name"] for n in pointers if node_kind(n) == kind and n["name"]]
+        if kind_names:
+            return min(kind_names, key=len)
+    candidates = [n["name"] for n in members if n["name"] and not GENERIC_NODE_NAME.match(n["name"].strip())]
+    return min(candidates, key=len, default=main["name"])
+
+
 def build_devices():
-    nodes = scan_evdev()
+    nodes = [n for n in scan_evdev() if not n["real"].startswith(VIRTUAL_INPUT_PREFIX)]
     hd = hypr_devices()
     hypr_mice = [m.get("name", "") for m in (hd or {}).get("mice", [])]
     by_internal = {}
@@ -674,15 +797,24 @@ def build_devices():
         p = main["props"]
         has_keyboard = any(n["props"].get("ID_INPUT_KEYBOARD") == "1" for n in members)
         product = (p.get("ID_MODEL_FROM_DATABASE") or "").strip()
-        # Shortest member name is usually the bare product name ("Keychron C2 Pro 8K").
-        base_name = min((n["name"] for n in members if n["name"]), key=len, default=main["name"])
+        base_name = choose_base_name(members, pointers, main, kind)
         first_iface = sorted(members, key=lambda n: n["iface"])[0]
         role = "pointer"
         if kind == "mouse" and has_keyboard:
-            if POINTER_HINT.search(base_name) or POINTER_HINT.search(product) or node_kind(first_iface) == "mouse":
+            has_kbd_hint = any(KEYBOARD_HINT.search(n["name"] or "") for n in members) or bool(KEYBOARD_HINT.search(product))
+            has_ptr_hint = bool(POINTER_HINT.search(base_name) or POINTER_HINT.search(product))
+            distinct_ifaces = len({n["iface"] for n in members}) > 1
+            first_is_pure_mouse = (
+                distinct_ifaces
+                and node_kind(first_iface) == "mouse"
+                and first_iface["props"].get("ID_INPUT_KEYBOARD") != "1"
+            )
+            if has_ptr_hint and not has_kbd_hint:
                 role = "pointer"  # e.g. MMO mice whose macro keys use a keyboard interface
-            elif any(KEYBOARD_HINT.search(n["name"] or "") for n in members) or KEYBOARD_HINT.search(product):
+            elif has_kbd_hint:
                 role = "keyboard-pointer"  # a keyboard's mouse-keys interface
+            elif first_is_pure_mouse:
+                role = "pointer"
             # else: unnamed combo (e.g. cheap 2.4G mouse dongles that also expose a keyboard
             # interface for macro keys): treat as a real pointer so it never gets hidden.
         hnames = set()
@@ -732,14 +864,19 @@ def build_devices():
         hid_ids = [m for n in members for m in HID_ID.findall(n["real"])]
         own_ids = HID_ID.findall(main["real"])  # deepest is the device itself, not its receiver
         key_id = own_ids[-1] if own_ids else None
-        if p.get("ID_BUS") == "bluetooth":
+        is_bt = p.get("ID_BUS") == "bluetooth" or bool(HID_BT_BUS.search(main["real"] + "/"))
+        if is_bt:
             ids, pct = bluez_info(read(os.path.join(main["real"], "uniq")))
             if ids:
                 hid_ids.append(ids)
                 key_id = ids
             if pct is not None and (battery is None or battery["percent"] is None):
                 battery = dict(battery or {"level": "", "charging": False}, percent=pct, source="bluez")
-        vendors = [v for v, _ in hid_ids if v != "0000"] + [p.get("ID_VENDOR_ID", "").upper()]
+        vendors = [
+            BT_VENDOR_ALIASES.get(v.upper(), v.upper()) for v, _ in hid_ids if v and v != "0000"
+        ] + [
+            BT_VENDOR_ALIASES.get(p.get("ID_VENDOR_ID", "").upper(), p.get("ID_VENDOR_ID", "").upper())
+        ]
         vendor = next((v for v in vendors if v and v != "0000"), "")
         logitech = LOGITECH in vendors
         if logitech and (battery is not None or not receiver) and (battery is None or battery["percent"] is None):
@@ -750,6 +887,8 @@ def build_devices():
                     battery = dict(battery or {"level": ""}, percent=solaar[pid]["percent"],
                                    charging=solaar[pid]["charging"], source="solaar")
                     break
+        bus = caps["bus"] or ("bluetooth" if is_bt else "")
+        caps["bus"] = bus
         devices.append({
             "id": gid,
             "receiver": receiver,
@@ -757,11 +896,11 @@ def build_devices():
             "vendor": vendor,
             "battery": battery,
             "asleep": receiver and battery is None,
-            "name": display_name(base_name, vendor, p.get("ID_BUS") == "bluetooth"),
+            "name": display_name(base_name, vendor, is_bt),
             "product": product,
             "kind": kind,
             "role": role,
-            "bus": caps["bus"],
+            "bus": bus,
             "hyprNames": hnames,
             "hwKey": hw_key(*key_id) if key_id and key_id[0] != "0000" else "",
             "usbId": (p.get("ID_VENDOR_ID", "") + ":" + p.get("ID_MODEL_ID", "")).upper() if p.get("ID_VENDOR_ID") else "",
@@ -781,9 +920,12 @@ def with_values(devices):
         values, defaults, overridden = {}, {}, []
         for key in d["settings"]:
             opt = global_option(key, d["kind"])
-            if opt not in cache:
-                cache[opt] = hypr_option(opt)
-            default = cache[opt]
+            if opt is None:
+                default = False if KEYS[key][0] == "bool" else None
+            else:
+                if opt not in cache:
+                    cache[opt] = hypr_option(opt)
+                default = cache[opt]
             if key == "accel_profile" and not default:
                 default = ""  # libinput default (adaptive for most devices)
             defaults[key] = default
@@ -793,14 +935,23 @@ def with_values(devices):
                     try:
                         v = coerce(key, data[hn][key])
                         overridden.append(key)
+                        break
                     except ValueError:
                         v = None
-                    break
             values[key] = default if v is None else v
         d["values"] = values
         d["defaults"] = defaults
         d["overridden"] = overridden
     return devices
+
+
+def has_indrop_require(text):
+    """True if hyprland.lua actively loads hypr.indrop (ignoring commented-out lines)."""
+    for line in text.splitlines():
+        code = line.split("--", 1)[0]
+        if "hypr.indrop" in code:
+            return True
+    return False
 
 
 def loader_installed():
@@ -809,7 +960,7 @@ def loader_installed():
             text = f.read()
     except OSError:
         return False
-    return os.path.exists(LOADER_DEST) and "hypr.indrop" in text
+    return os.path.exists(LOADER_DEST) and has_indrop_require(text)
 
 
 def find_device(devid):
@@ -821,6 +972,16 @@ def find_device(devid):
     raise ValueError("device not found (unplugged?)")
 
 
+def reload_hyprland(cmd_name):
+    code, out, err = run(["hyprctl", "reload"])
+    if code != 0:
+        msg = (err or out or f"hyprctl reload exited {code}").strip()
+        log(cmd_name, "hyprctl reload failed: " + msg)
+        raise RuntimeError(msg)
+    _, errs, _ = run(["hyprctl", "configerrors"])
+    if errs.strip():
+        log(cmd_name, "hyprctl configerrors: " + errs.strip())
+    return errs.strip()
 
 
 def cmd_list():
@@ -841,32 +1002,61 @@ def cmd_set(devid, key, raw):
     value = coerce(key, raw)
     for hn in d["hyprNames"]:
         apply_live(hn, key, value)
-    data = load_data()
-    for hn in d["hyprNames"] + d.get("linkedNames", []):
-        data.setdefault(hn, {})[key] = to_text(value)
-    save_data(data)
+    # If a linked connection (e.g. USB + Bluetooth both active) is also present in
+    # Hyprland right now, update it live too so both connections stay in sync.
+    linked = d.get("linkedNames", [])
+    if linked:
+        hd = hypr_devices()
+        active_mice = {m.get("name", "") for m in (hd or {}).get("mice", [])}
+        for ln in linked:
+            if ln in active_mice:
+                try:
+                    apply_live(ln, key, value)
+                except RuntimeError:
+                    pass
+    with file_lock(DATA_FILE):
+        data = load_data()
+        for hn in d["hyprNames"] + linked:
+            data.setdefault(hn, {})[key] = to_text(value)
+        save_data(data)
     return {"ok": True, "applied": {key: value}, "names": d["hyprNames"], "persisting": loader_installed()}
 
 
 def cmd_reset(devid, key=None):
     d = find_device(devid)
-    data = load_data()
-    for hn in d["hyprNames"] + d.get("linkedNames", []):
-        if hn in data:
-            if key:
-                for k in key.split(","):
-                    data[hn].pop(k, None)
-            else:
-                data[hn] = {}
-            if not data[hn]:
-                del data[hn]
-    save_data(data)
+    keys_to_clear = None
+    if key:
+        keys_to_clear = [k.strip() for k in key.split(",") if k.strip()]
+        if not keys_to_clear:
+            raise ValueError("expected at least one setting key")
+        for k in keys_to_clear:
+            if k not in KEYS:
+                raise ValueError(f"unknown setting {k}")
+    with file_lock(DATA_FILE):
+        data = load_data()
+        for hn in d["hyprNames"] + d.get("linkedNames", []):
+            if hn in data:
+                if keys_to_clear is not None:
+                    for k in keys_to_clear:
+                        data[hn].pop(k, None)
+                else:
+                    data[hn] = {}
+                if not data[hn]:
+                    del data[hn]
+        save_data(data)
+        remaining = {hn: dict(data.get(hn, {})) for hn in d["hyprNames"]}
     # Per-device values set at runtime can only be cleared by re-reading the config.
-    run(["hyprctl", "reload"])
-    _, errs, _ = run(["hyprctl", "configerrors"])
-    if errs.strip():
-        log("reset", "hyprctl configerrors: " + errs.strip())
-    return {"ok": True, "reloaded": True, "configErrors": errs.strip()}
+    errs = reload_hyprland("reset")
+    # If saving is not enabled yet, `hyprctl reload` also clears every other live override;
+    # re-apply remaining saved keys for this device on partial resets so UI and Hyprland stay aligned.
+    if keys_to_clear is not None and not loader_installed():
+        for hn, vals in remaining.items():
+            for k, raw_val in vals.items():
+                try:
+                    apply_live(hn, k, coerce(k, raw_val))
+                except (ValueError, RuntimeError):
+                    pass
+    return {"ok": True, "reloaded": True, "configErrors": errs}
 
 
 def cmd_install_hypr():
@@ -882,23 +1072,20 @@ def cmd_install_hypr():
     shutil.copy2(LOADER_SRC, LOADER_DEST)
     with open(HYPRLAND_LUA, encoding="utf-8") as f:
         text = f.read()
-    if "hypr.indrop" not in text:
+    if not has_indrop_require(text):
         shutil.copy2(HYPRLAND_LUA, HYPRLAND_LUA + ".bak." + stamp)
         backups.append(HYPRLAND_LUA + ".bak." + stamp)
-        lines = text.split("\n")
+        lines = text.splitlines()
         # After the user's input overrides so per-device values win; else append.
-        idx = next((i for i, l in enumerate(lines) if re.match(r'^\s*require\("hypr\.input"\)', l)), None)
+        input_req = re.compile(r"""^\s*require\s*\(?\s*["']hypr\.input["']\s*\)?""")
+        idx = next((i for i, l in enumerate(lines) if input_req.match(l)), None)
         if idx is None:
             lines.append(REQUIRE_LINE)
         else:
             lines.insert(idx + 1, REQUIRE_LINE)
-        with open(HYPRLAND_LUA, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-    run(["hyprctl", "reload"])
-    _, errs, _ = run(["hyprctl", "configerrors"])
-    if errs.strip():
-        log("install-hypr", "hyprctl configerrors: " + errs.strip())
-    return {"ok": True, "loader": LOADER_DEST, "backups": backups, "configErrors": errs.strip()}
+        atomic_write(HYPRLAND_LUA, "\n".join(lines) + "\n")
+    errs = reload_hyprland("install-hypr")
+    return {"ok": True, "loader": LOADER_DEST, "backups": backups, "configErrors": errs}
 
 
 def plugin_version():
@@ -1026,7 +1213,7 @@ def main(argv):
             res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
         elif cmd == "solaar-install":
             res = cmd_solaar_install()
-        elif cmd == "keyboard-pointers":
+        elif cmd == "keyboard-pointers" and len(args) == 1:
             res = cmd_keyboard_pointers(*args)
         elif cmd == "solaar-dismiss":
             res = cmd_solaar_dismiss()
