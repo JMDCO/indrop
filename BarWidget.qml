@@ -20,9 +20,12 @@ BarWidget {
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   readonly property string backend: decodeURIComponent(Qt.resolvedUrl("bin/indrop").toString().replace(/^file:\/\//, ""))
+  readonly property string autotuneBackend: decodeURIComponent(Qt.resolvedUrl("bin/indrop-autotune").toString().replace(/^file:\/\//, ""))
 
   property bool popupOpen: false
   property var devices: []
+  property var autotune: ({})
+  property var autotuneQueue: []
   property bool persisting: true
   property bool logitech: false
   property bool solaarInstalled: true
@@ -282,6 +285,7 @@ BarWidget {
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
           root.showKeyboardPointers = !!r.showKeyboardPointers
+          root.autotune = r.autotune || ({})
           root.loaded = true
         } catch (e) {
           root.errorText = strings.t("error.backend")
@@ -293,6 +297,43 @@ BarWidget {
   Process {
     id: solaarProc
     onExited: Qt.callLater(root.refresh)
+  }
+
+  Process {
+    id: autotuneProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var r = JSON.parse(text)
+          if (r && r.ok === false) {
+            root.errorText = String(r.error || "error").slice(0, 200)
+          } else if (r && r.status) {
+            root.autotune = r.status
+            root.errorText = ""
+          }
+        } catch (e) {
+          root.errorText = strings.t("error.backend")
+        }
+      }
+    }
+    onExited: {
+      if (root.autotuneQueue.length > 0) Qt.callLater(root.pumpAutotune)
+      else Qt.callLater(root.refresh)
+    }
+  }
+
+  function pumpAutotune() {
+    if (autotuneProc.running || autotuneQueue.length === 0) return
+    var nextArgs = autotuneQueue[0]
+    autotuneQueue = autotuneQueue.slice(1)
+    autotuneProc.command = [autotuneBackend].concat(nextArgs)
+    autotuneProc.running = true
+  }
+
+  function runAutotune(args) {
+    autotuneQueue = autotuneQueue.concat([args])
+    pumpAutotune()
   }
 
   function solaarAction(cmd) {
@@ -1043,6 +1084,131 @@ BarWidget {
           { value: "2", label: strings.t("dragLock.sticky") }
         ]
         onPicked: function(x) { root.setValue(card.dev.id, "drag_lock", Number(x)) }
+      }
+    }
+
+    // Opt-in behavior-driven trackpad tuning (one change per pass, judged by the next).
+    SectionBox {
+      id: tuneBox
+      visible: card.open && card.dev.kind === "touchpad"
+      readonly property bool tuneEnabled: !!(root.autotune && root.autotune.enabled)
+      readonly property bool autoOn: !!(root.autotune && root.autotune.autoApply)
+      readonly property string accessState: String((root.autotune && root.autotune.access) || "unknown")
+      readonly property var devTune: (root.autotune && root.autotune.devices && root.autotune.devices[card.dev.id]) || null
+      readonly property var tuneChanges: (devTune && devTune.changes) || []
+      readonly property var tuneEvidence: (devTune && devTune.evidence) || ({})
+      readonly property var autoNote: (devTune && devTune.autoNote) || null
+
+      SwitchRow {
+        label: strings.t("autotune.enable")
+        checked: tuneBox.tuneEnabled
+        onToggled: root.runAutotune([tuneBox.tuneEnabled ? "disable" : "enable"])
+      }
+
+      Dim {
+        width: parent.width
+        visible: !tuneBox.tuneEnabled
+        text: strings.t("autotune.enableHint")
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: tuneBox.tuneEnabled && tuneBox.accessState === "denied"
+        Dim { width: parent.width; text: strings.t("autotune.accessNeeded") }
+        Button {
+          text: strings.t("autotune.grantAccess")
+          bordered: true
+          fontSize: Style.font.caption
+          onClicked: root.runAutotune(["grant-access"])
+        }
+      }
+
+      SwitchRow {
+        visible: tuneBox.tuneEnabled && tuneBox.accessState !== "denied"
+        label: strings.t("autotune.autoApply")
+        checked: tuneBox.autoOn
+        onToggled: root.runAutotune([tuneBox.autoOn ? "auto-off" : "auto-on"])
+      }
+
+      Dim {
+        width: parent.width
+        visible: tuneBox.tuneEnabled && tuneBox.accessState !== "denied" && !tuneBox.autoNote && tuneBox.tuneChanges.length === 0
+        text: {
+          if (!tuneBox.devTune || tuneBox.devTune.verdict === "collecting") {
+            return strings.t("autotune.collecting")
+              .arg(tuneBox.tuneEvidence.moves || 0).arg(200)
+              .arg(tuneBox.tuneEvidence.scrolls || 0).arg(40)
+          }
+          if (tuneBox.devTune.verdict === "watching" && tuneBox.devTune.previous)
+            return strings.t("autotune.watching").arg(tuneBox.devTune.previous.reason || "")
+          return strings.t("autotune.healthy")
+            .arg(tuneBox.tuneEvidence.moves || 0)
+            .arg(tuneBox.tuneEvidence.scrolls || 0)
+        }
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: tuneBox.tuneEnabled && !!tuneBox.autoNote
+        Label {
+          width: parent.width
+          font.bold: true
+          color: Commons.Color.accent
+          text: tuneBox.autoNote ? strings.t("autotune.autoBanner").arg(tuneBox.autoNote.summary || "") : ""
+        }
+        Dim {
+          width: parent.width
+          visible: !!(tuneBox.autoNote && tuneBox.autoNote.reason)
+          text: tuneBox.autoNote ? String(tuneBox.autoNote.reason || "") : ""
+        }
+        Row {
+          spacing: Style.space(6)
+          Button {
+            text: strings.t("autotune.undo")
+            bordered: true
+            fontSize: Style.font.caption
+            onClicked: root.runAutotune(["undo", card.dev.id])
+          }
+          Button {
+            text: strings.t("autotune.ok")
+            fontSize: Style.font.caption
+            onClicked: root.runAutotune(["dismiss", card.dev.id])
+          }
+        }
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: tuneBox.tuneEnabled && tuneBox.tuneChanges.length > 0
+        Label {
+          width: parent.width
+          font.bold: true
+          text: tuneBox.devTune
+            ? strings.t(tuneBox.devTune.verdict === "undo" ? "autotune.undoSuggested" : "autotune.ready").arg(tuneBox.devTune.summary || "")
+            : ""
+        }
+        Dim {
+          width: parent.width
+          text: tuneBox.tuneChanges.length > 0 ? String(tuneBox.tuneChanges[0].reason || "") : ""
+        }
+        Row {
+          spacing: Style.space(6)
+          Button {
+            text: strings.t(tuneBox.devTune && tuneBox.devTune.verdict === "undo" ? "autotune.undo" : "autotune.apply")
+            bordered: true
+            fontSize: Style.font.caption
+            onClicked: root.runAutotune(["apply", card.dev.id])
+          }
+          Button {
+            visible: !!(tuneBox.devTune && tuneBox.devTune.verdict === "undo")
+            text: strings.t("autotune.keep")
+            fontSize: Style.font.caption
+            onClicked: root.runAutotune(["keep", card.dev.id])
+          }
+        }
       }
     }
 
