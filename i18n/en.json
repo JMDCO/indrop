@@ -83,5 +83,21 @@
   "kbToggle.hide": "Hide keyboard mouse functions",
   "kbToggle.tooltip": "Some keyboards have a built-in mouse function (mouse keys).\nOnly useful if you've set it up on your keyboard.",
   "report.link": "Report an issue",
-  "report.tooltip": "Opens a pre-filled bug report on GitHub in your browser.\nNothing is sent until you submit it, and device names are left out."
+  "report.tooltip": "Opens a pre-filled bug report on GitHub in your browser.\nNothing is sent until you submit it, and device names are left out.",
+  "autotune.enable": "Adaptive tuning (learn from gestures)",
+  "autotune.enableHint": "Watches touchpad movement patterns (overshoots, re-strokes, scroll reversals) in a lightweight background service. Off by default; never reads keyboards.",
+  "autotune.autoApply": "Auto-update settings",
+  "autotune.autoApplyHint": "Applies one small change per pass when confident, judges it on the next pass, and logs why. Always one-click Undo.",
+  "autotune.accessNeeded": "Touchpad read access is required to observe finger gestures. Grants read access to touchpad nodes only; keyboards stay locked.",
+  "autotune.grantAccess": "Grant touchpad access",
+  "autotune.collecting": "Learning your trackpad habits (%1/%2 moves, %3/%4 scrolls)…",
+  "autotune.watching": "Watching last change: %1",
+  "autotune.ready": "Suggested change: %1",
+  "autotune.undoSuggested": "Undo recommended: %1",
+  "autotune.apply": "Apply",
+  "autotune.undo": "Undo",
+  "autotune.keep": "Keep anyway",
+  "autotune.autoBanner": "Auto-tuned: %1",
+  "autotune.ok": "OK",
+  "autotune.healthy": "Settings match your gestures (%1 moves, %2 scrolls observed)."
 }

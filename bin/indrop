@@ -12,6 +12,7 @@ Commands (all print one JSON object on stdout):
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
   indrop report                    Versions, anonymized device list and settings, recent log: JSON for a bug report
   indrop report --url              Print a ready-to-open GitHub issue URL with that info filled in (nothing is sent)
+  indrop autotune <action> [args]  Opt-in adaptive trackpad tuning (status|enable|disable|auto-on|auto-off|apply|undo|keep)
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
 they are never interpolated into shell commands, and are escaped as Lua strings
@@ -40,6 +41,9 @@ PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOADER_SRC = os.path.join(PLUGIN_DIR, "hypr", "indrop.lua")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "indrop")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
+AUTOTUNE_STATUS_FILE = os.path.join(STATE_DIR, "autotune-status.json")
+AUTOTUNE_STATE_FILE = os.path.join(STATE_DIR, "autotune-state.json")
+AUTOTUNE_BIN = os.path.join(PLUGIN_DIR, "bin", "indrop-autotune")
 LOG_FILE = os.path.join(STATE_DIR, "indrop.log")
 LOG_MAX = 256 * 1024
 ISSUE_URL = "https://github.com/JMDCO/indrop/issues/new"
@@ -823,6 +827,28 @@ def find_device(devid):
 
 
 
+def load_autotune():
+    """Read cached adaptive-tuning status without spawning any background process."""
+    base = {"enabled": False, "autoApply": False, "service": "inactive", "access": "unknown", "devices": {}}
+    try:
+        with open(AUTOTUNE_STATUS_FILE, encoding="utf-8") as f:
+            snap = json.load(f)
+        if isinstance(snap, dict):
+            base.update(snap)
+            return base
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(AUTOTUNE_STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict):
+            base["enabled"] = bool(st.get("enabled"))
+            base["autoApply"] = bool(st.get("autoApply"))
+    except (OSError, ValueError):
+        pass
+    return base
+
+
 def cmd_list():
     devices, hypr_ok = build_devices()
     sync_links(update_links(devices))
@@ -831,7 +857,8 @@ def cmd_list():
             "logitech": any(d["logitech"] for d in devices),
             "solaar": bool(shutil.which("solaar")),
             "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed")),
-            "showKeyboardPointers": bool(load_state().get("showKeyboardPointers"))}
+            "showKeyboardPointers": bool(load_state().get("showKeyboardPointers")),
+            "autotune": load_autotune()}
 
 
 def cmd_set(devid, key, raw):
@@ -1039,6 +1066,11 @@ def main(argv):
             if args:
                 print(res["url"])
                 return 0
+        elif cmd == "autotune" and args:
+            if not os.path.exists(AUTOTUNE_BIN):
+                raise RuntimeError("autotune helper missing from plugin folder")
+            p = subprocess.run([sys.executable, AUTOTUNE_BIN] + args)
+            return p.returncode
         else:
             log(cmd, "unknown command or wrong arguments")
             print(__doc__)

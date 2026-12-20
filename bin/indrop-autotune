@@ -1,0 +1,1587 @@
+#!/usr/bin/env python3
+"""InDrop opt-in adaptive trackpad tuner.
+
+Watches touchpad evdev kinematics (strictly ID_INPUT_TOUCHPAD=1, never keyboards),
+tracks overshoot corrections, re-strokes, scroll reversals, and repeated scrolls,
+and follows a conservative one-change-per-pass tuning loop:
+
+  1. Propose at most one bounded change per pass (sensitivity, scroll_factor, or
+     flat -> adaptive acceleration), listing any other eligible changes as queued.
+  2. Every applied change records a watch spec and before-rates.
+  3. The next pass waits for fresh movement evidence, judges the change once, and
+     either keeps it or proposes/runs an undo with a plain-English logged reason.
+  4. Hand-edited settings are left untouched ("overridden"); undone nudges wait
+     until as many new moves ask for them again.
+
+Off by default: nothing runs in the background unless the user explicitly enables
+adaptive tuning. Auto-apply is a second opt-in switch on top of observation.
+
+Commands (all print one JSON object on stdout):
+  indrop-autotune status [device-id]        Current service, permission, proposal & log summary
+  indrop-autotune enable                    Install and start indrop-autotune.service
+  indrop-autotune disable                   Stop and remove indrop-autotune.service
+  indrop-autotune auto-on                   Enable automatic application of confident passes
+  indrop-autotune auto-off                  Switch back to observe-and-suggest only
+  indrop-autotune evaluate [device-id]      Re-run evaluation now and update cached status
+  indrop-autotune apply <device-id>         Apply the current proposal via bin/indrop
+  indrop-autotune undo <device-id>          Revert the last applied pass via bin/indrop
+  indrop-autotune keep <device-id>          Overrule a pending undo and keep the change
+  indrop-autotune dismiss <device-id>       Dismiss the last auto-applied notice
+  indrop-autotune grant-access              Install touchpad-only udev uaccess rule via pkexec
+  indrop-autotune revoke-access             Remove touchpad-only udev rule via pkexec
+  indrop-autotune udev-rule                 Print the udev rule text
+  indrop-autotune daemon                    Run the background touchpad watcher (systemd)
+"""
+import array
+from collections import deque
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")) / "indrop"
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+INDROP_BIN = PLUGIN_DIR / "bin" / "indrop"
+DB_PATH = STATE_DIR / "autotune.db"
+STATE_FILE = STATE_DIR / "autotune-state.json"
+LOG_FILE = STATE_DIR / "autotune-log.json"
+STATUS_FILE = STATE_DIR / "autotune-status.json"
+UNIT_NAME = "indrop-autotune.service"
+UDEV_RULE_PATH = Path("/etc/udev/rules.d/70-indrop-autotune.rules")
+UDEV_RULE = (
+    "# InDrop adaptive tuning: let the active seat read touchpad nodes only. Keyboards stay root:input.\n"
+    'SUBSYSTEM=="input", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"\n'
+)
+
+# ---- evdev constants ------------------------------------------------------
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SYN_REPORT = 0
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR = 0x2F, 0x30
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
+ABS_MT_TOOL_TYPE, ABS_MT_TRACKING_ID, ABS_MT_PRESSURE = 0x37, 0x39, 0x3A
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+BTN_TOOL_PEN, BTN_TOOL_FINGER, BTN_TOUCH = 0x140, 0x145, 0x14A
+MT_TOOL_PALM = 2
+INPUT_PROP_POINTER, INPUT_PROP_DIRECT = 0, 1
+EVENT = struct.Struct("@llHHi")
+CLOCK_MONOTONIC = 1
+
+
+def _ioc(direction, nr, size):
+    return (direction << 30) | (size << 16) | (ord("E") << 8) | nr
+
+
+def EVIOCGABS(code):
+    return _ioc(2, 0x40 + code, 24)
+
+
+def EVIOCSCLOCKID():
+    return _ioc(1, 0xA0, 4)
+
+
+# ---- kinematics & tuning constants ----------------------------------------
+REST_MM_S = 2.0
+TAP_SECONDS = 0.25
+TAP_MM = 3.0
+SWIPE_MM = 8.0
+PINCH_MM = 6.0
+DEFAULT_SIZE_MM = (69.0, 55.0)
+APPLE_USB_SIZE_MM = (104.0, 75.0)
+UDEV_DATA = Path("/run/udev/data")
+RETENTION = 7 * 86400
+EVAL_INTERVAL = 600.0
+SCAN_INTERVAL = 10.0
+FLUSH_INTERVAL = 60.0
+
+# Behavioral fingerprints of mis-tuned pointer / scroll speed.
+CORRECTION_GAP = 0.45      # s between lift and short opposite correcting move
+CORRECTION_MAX_MM = 4.0    # short opposite move
+LONG_MOVE_MM = 6.0         # move worth judging
+RESTROKE_GAP = 0.60        # s between consecutive same-direction long moves
+SCROLL_GAP = 0.60
+SCROLL_LONG_MM = 10.0
+
+# Bounded nudges per pass so tuning converges smoothly instead of lurching.
+SENS_STEP = 0.08           # Hyprland sensitivity [-1.0, 1.0] (~4% of full range)
+SCROLL_NUDGE_DOWN = 0.92
+SCROLL_NUDGE_UP = 1.10
+SENS_MIN, SENS_MAX = -1.0, 1.0
+SCROLL_MIN, SCROLL_MAX = 0.05, 5.0
+
+# Minimum evidence before proposing or judging a change.
+MIN_MOVES = 200
+MIN_LONG_MOVES = 50
+MIN_MOVING_SECONDS = 300.0
+MIN_SCROLLS = 40
+JUDGE_MOVES = 150
+JUDGE_SECONDS = 180.0
+JUDGE_SCROLLS = 40
+HELPED_BY = 0.02
+WORSE_BY = 0.05
+
+OVERSHOOT_TRIGGER = 0.20
+RESTROKE_TRIGGER = 0.12
+SCROLL_REVERSAL_TRIGGER = 0.25
+SCROLL_RESTROKE_TRIGGER = 0.30
+
+METRIC_NAMES = {
+    "correctionRate": ("overshoot corrections", "long moves"),
+    "restrokeRate": ("re-strokes", "long moves"),
+    "scrollReversalRate": ("scroll reversals", "scrolls"),
+    "scrollRestrokeRate": ("repeated scrolls", "scrolls"),
+}
+
+KEY_LABELS = {
+    "sensitivity": "Pointer speed",
+    "scroll_factor": "Scroll speed",
+    "accel_profile": "Acceleration",
+}
+
+
+# ---- atomic storage & locks -----------------------------------------------
+@contextlib.contextmanager
+def file_lock(path):
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def atomic_write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, separators=(",", ":"), ensure_ascii=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_text(path, default=""):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return default
+
+
+def load_json(path, default):
+    try:
+        val = json.loads(Path(path).read_text(encoding="utf-8"))
+        return val if isinstance(val, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def load_state():
+    st = load_json(STATE_FILE, {})
+    return {
+        "enabled": bool(st.get("enabled")),
+        "autoApply": bool(st.get("autoApply")),
+        "seenAuto": dict(st.get("seenAuto") or {}),
+    }
+
+
+def save_state(state):
+    atomic_write_json(STATE_FILE, state)
+
+
+def load_log():
+    return load_json(LOG_FILE, [])
+
+
+def save_log(entries):
+    atomic_write_json(LOG_FILE, entries[-50:])
+
+
+# ---- hardware discovery (touchpads only) ----------------------------------
+def bit(words, index):
+    parts = words.split()
+    parts.reverse()
+    word, offset = divmod(index, 64)
+    if word >= len(parts):
+        return False
+    try:
+        return (int(parts[word], 16) >> offset) & 1 == 1
+    except ValueError:
+        return False
+
+
+def udev_props(sysdev):
+    try:
+        r = subprocess.run(
+            ["udevadm", "info", "-q", "property", "-p", sysdev],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    props = {}
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v
+    return props
+
+
+def udev_size_mm(node):
+    try:
+        rdev = os.stat(node).st_rdev
+    except OSError:
+        return None
+    values = {}
+    for line in read_text(UDEV_DATA / f"c{os.major(rdev)}:{os.minor(rdev)}").splitlines():
+        if line.startswith("E:") and "=" in line:
+            k, _, v = line[2:].partition("=")
+            values[k] = v
+    try:
+        w, h = float(values["ID_INPUT_WIDTH_MM"]), float(values["ID_INPUT_HEIGHT_MM"])
+        return (w, h) if w > 0 and h > 0 else None
+    except (KeyError, ValueError):
+        return None
+
+
+def abs_info(fd, code):
+    buf = array.array("i", [0] * 6)
+    try:
+        fcntl.ioctl(fd, EVIOCGABS(code), buf)
+    except OSError:
+        return None
+    _, minimum, maximum, _, _, resolution = buf
+    if maximum <= minimum:
+        return None
+    return {"min": minimum, "max": maximum, "res": resolution}
+
+
+def discover_touchpads():
+    """Find physical touchpad evdev nodes and compute the same device id bin/indrop uses."""
+    pads = []
+    base = "/sys/class/input"
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return pads
+    for e in entries:
+        if not e.startswith("event"):
+            continue
+        sysdev = os.path.join(base, e)
+        dev = os.path.join(sysdev, "device")
+        real = os.path.realpath(dev)
+        if real.startswith("/sys/devices/virtual/input/"):
+            continue
+        props = udev_props(sysdev)
+        if props.get("ID_INPUT_TOUCHPAD") != "1":
+            continue
+        phys = read_text(os.path.join(dev, "phys"))
+        uniq = read_text(os.path.join(dev, "uniq"))
+        is_bt = props.get("ID_BUS") == "bluetooth" or bool(
+            re.search(r"/0005:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}/", real + "/")
+        )
+        base_group = props.get("LIBINPUT_DEVICE_GROUP") or (
+            (props.get("ID_BUS", "") + ":" + phys) if phys else ("ev:" + e)
+        )
+        dev_id = base_group + (("/" + uniq.lower()) if is_bt and uniq else "")
+        abs_bits = read_text(os.path.join(dev, "capabilities", "abs"))
+        multitouch = bit(abs_bits, ABS_MT_SLOT) and bit(abs_bits, ABS_MT_POSITION_X)
+        vid = props.get("ID_VENDOR_ID", "").upper()
+        node = "/dev/input/" + e
+        size = udev_size_mm(node) or (APPLE_USB_SIZE_MM if vid == "05AC" else DEFAULT_SIZE_MM)
+        pads.append({
+            "node": node,
+            "event": e,
+            "device": dev_id,
+            "multitouch": multitouch,
+            "sizeMm": size,
+        })
+    return pads
+
+
+# ---- pure evdev session classifier & behavioral fingerprinter -------------
+def _cos(a, b):
+    la, lb = math.hypot(a["dx"], a["dy"]), math.hypot(b["dx"], b["dy"])
+    if la < 0.5 or lb < 0.5:
+        return None
+    return (a["dx"] * b["dx"] + a["dy"] * b["dy"]) / (la * lb)
+
+
+def classify_session(ses, now):
+    """Classify one completed touch contact sequence."""
+    duration = now - ses["start"]
+    if ses["palm"]:
+        return "palm"
+    if duration <= TAP_SECONDS and ses["dist"] < TAP_MM and not ses["clicked"]:
+        return {1: "tap", 2: "tap2"}.get(ses["max"], "tap3")
+    if ses["max"] >= 4:
+        return "swipe4" if ses["dist"] >= SWIPE_MM else "move"
+    if ses["max"] == 3:
+        return "swipe3" if ses["dist"] >= SWIPE_MM else "move"
+    if ses["max"] == 2:
+        if ses["gapMax"] >= PINCH_MM:
+            return "pinch"
+        return "scroll" if ses["dist"] >= TAP_MM else "move"
+    return "move"
+
+
+def flag_session(rec, prev):
+    """Detect behavioral fingerprints linking this session to the previous one. Pure.
+
+    - 'correction': long move followed at once by a short opposite move (speed too fast).
+    - 'restroke': long move followed at once by another long move the same way (too slow).
+    - 'scrollCorrection': scroll followed at once by a shorter opposite scroll (too fast).
+    - 'scrollRestroke': long scroll followed at once by another long scroll same way (too slow).
+    """
+    if not prev:
+        return ""
+    gap = rec["start"] - prev["end"]
+    if rec["kind"] == "move" and prev["kind"] == "move":
+        c = _cos(rec, prev)
+        if c is not None and gap < CORRECTION_GAP and rec["dist"] < CORRECTION_MAX_MM and prev["dist"] >= LONG_MOVE_MM and c < -0.3:
+            return "correction"
+        if c is not None and gap < RESTROKE_GAP and rec["dist"] >= LONG_MOVE_MM and prev["dist"] >= LONG_MOVE_MM and c > 0.7:
+            return "restroke"
+    if rec["kind"] == "scroll" and prev["kind"] == "scroll" and gap < SCROLL_GAP and abs(rec["dy"]) >= 0.5 and abs(prev["dy"]) >= 0.5:
+        same = (rec["dy"] > 0) == (prev["dy"] > 0)
+        if not same and rec["dist"] < prev["dist"] * 0.5:
+            return "scrollCorrection"
+        if same and rec["dist"] >= SCROLL_LONG_MM and prev["dist"] >= SCROLL_LONG_MM:
+            return "scrollRestroke"
+    return ""
+
+
+class Pad:
+    """One touchpad's evdev stream turned into physical-mm sessions. Pure."""
+
+    def __init__(self, info, axes, now):
+        self.info = info
+        x = axes.get("x") or {"min": 0, "max": 1, "res": 0}
+        y = axes.get("y") or {"min": 0, "max": 1, "res": 0}
+        size = info.get("sizeMm") or DEFAULT_SIZE_MM
+        self.res_x = x["res"] or (max(1, x["max"] - x["min"]) / size[0])
+        self.res_y = y["res"] or (max(1, y["max"] - y["min"]) / size[1])
+        self.multitouch = info.get("multitouch", True)
+        self.slots = {}
+        self.slot = 0
+        self.pending = {}
+        self.buttons = {}
+        self.session = None
+        self.sessions = []
+        self.prev = None
+        self.moving_seconds = 0.0
+        self.last_frame = now
+
+    def feed(self, typ, code, value, now):
+        if typ == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                self.pending.setdefault(self.slot, {})["id"] = value
+            elif code == ABS_MT_POSITION_X or (code == ABS_X and not self.multitouch):
+                self.pending.setdefault(self.slot, {})["x"] = value
+            elif code == ABS_MT_POSITION_Y or (code == ABS_Y and not self.multitouch):
+                self.pending.setdefault(self.slot, {})["y"] = value
+            elif code == ABS_MT_TOOL_TYPE:
+                self.pending.setdefault(self.slot, {})["tool"] = value
+        elif typ == EV_KEY:
+            if code == BTN_TOUCH and not self.multitouch:
+                self.pending.setdefault(0, {})["id"] = 0 if value else -1
+            elif code in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+                pressed = value == 1 and not self.buttons.get(code)
+                self.buttons[code] = value == 1
+                if pressed and self.session is not None:
+                    self.session["clicked"] = True
+        elif typ == EV_SYN and code == SYN_REPORT:
+            self._frame(now)
+
+    def _frame(self, now):
+        dt = max(0.0, now - self.last_frame)
+        self.last_frame = now
+        for slot, change in self.pending.items():
+            st = self.slots.get(slot)
+            if "id" in change:
+                if change["id"] < 0:
+                    if st:
+                        st["id"] = -1
+                    continue
+                if not st or st["id"] != change["id"]:
+                    st = {"id": change["id"], "x": None, "y": None, "tool": 0, "px": None, "py": None}
+                    self.slots[slot] = st
+            if st is None:
+                continue
+            for key in ("x", "y", "tool"):
+                if key in change:
+                    st[key] = change[key]
+        self.pending = {}
+        active = [s for s in self.slots.values() if s["id"] >= 0 and s["x"] is not None and s["y"] is not None]
+        fingers = len(active)
+        speeds, dists = [], []
+        for s in active:
+            if s["px"] is not None and dt > 0:
+                d = math.hypot((s["x"] - s["px"]) / self.res_x, (s["y"] - s["py"]) / self.res_y)
+                dists.append(d)
+                speeds.append(d / dt)
+            s["px"], s["py"] = s["x"], s["y"]
+        speed = sum(speeds) / len(speeds) if speeds else 0.0
+        dist = sum(dists) / len(dists) if dists else 0.0
+
+        if fingers:
+            if self.session is None:
+                lead = active[0]
+                lead_slot = next((k for k, s in self.slots.items() if s is lead), None)
+                self.session = {
+                    "start": now, "max": 0, "dist": 0.0, "palm": False, "clicked": False,
+                    "gap0": None, "gapMax": 0.0, "peak": 0.0, "lead": lead_slot,
+                    "x0": lead["x"] / self.res_x, "y0": lead["y"] / self.res_y,
+                    "x1": lead["x"] / self.res_x, "y1": lead["y"] / self.res_y,
+                }
+            ses = self.session
+            ses["max"] = max(ses["max"], fingers)
+            ses["dist"] += dist
+            ses["peak"] = max(ses["peak"], speed)
+            leader = self.slots.get(ses["lead"])
+            if leader is None or leader["id"] < 0 or leader["x"] is None:
+                leader = active[0]
+            ses["x1"], ses["y1"] = leader["x"] / self.res_x, leader["y"] / self.res_y
+            if any(s["tool"] == MT_TOOL_PALM for s in active):
+                ses["palm"] = True
+            if fingers == 2:
+                a, b = active[0], active[1]
+                gap = math.hypot((a["x"] - b["x"]) / self.res_x, (a["y"] - b["y"]) / self.res_y)
+                if ses["gap0"] is None:
+                    ses["gap0"] = gap
+                ses["gapMax"] = max(ses["gapMax"], abs(gap - ses["gap0"]))
+            if dt > 0 and speed >= REST_MM_S:
+                self.moving_seconds += dt
+        elif self.session is not None:
+            self._end_session(now)
+
+        for slot in [k for k, v in self.slots.items() if v["id"] < 0]:
+            del self.slots[slot]
+
+    def _end_session(self, now):
+        ses, self.session = self.session, None
+        kind = classify_session(ses, now)
+        rec = {
+            "wall": time.time(),
+            "start": ses["start"],
+            "end": now,
+            "kind": kind,
+            "fingers": ses["max"],
+            "duration": round(now - ses["start"], 3),
+            "dist": round(ses["dist"], 2),
+            "peak": round(ses["peak"], 1),
+            "dx": round(ses["x1"] - ses["x0"], 2),
+            "dy": round(ses["y1"] - ses["y0"], 2),
+            "flag": "",
+            "device": self.info.get("device", ""),
+        }
+        rec["flag"] = flag_session(rec, self.prev)
+        self.sessions.append(rec)
+        self.prev = rec
+
+    def tick(self, now):
+        if self.session is not None and not any(s["id"] >= 0 for s in self.slots.values()) and now - self.last_frame > 0.5:
+            self._end_session(now)
+
+    def take_sessions(self):
+        out, self.sessions = self.sessions, []
+        moving, self.moving_seconds = self.moving_seconds, 0.0
+        return out, moving
+
+
+# ---- SQLite rolling 7-day behavioral store --------------------------------
+def db_open(path=None):
+    db_path = Path(path or DB_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = sqlite3.connect(str(db_path), timeout=10)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS sessions ("
+        "ts REAL, kind TEXT, fingers INT, duration REAL, dist REAL, peak REAL, "
+        "dx REAL, dy REAL, flag TEXT, device TEXT)"
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_dev_ts ON sessions(device, ts)")
+    db.execute("CREATE TABLE IF NOT EXISTS motion (ts REAL, moving_s REAL, device TEXT)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_motion_dev_ts ON motion(device, ts)")
+    db.commit()
+    return db
+
+
+def record_batch(db, sessions, motion_by_device, now=None):
+    now = time.time() if now is None else now
+    if sessions:
+        db.executemany(
+            "INSERT INTO sessions (ts, kind, fingers, duration, dist, peak, dx, dy, flag, device) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [(r["wall"], r["kind"], r["fingers"], r["duration"], r["dist"], r["peak"],
+              r["dx"], r["dy"], r["flag"], r["device"]) for r in sessions],
+        )
+    for dev, moving_s in (motion_by_device or {}).items():
+        if dev and moving_s > 0:
+            db.execute("INSERT INTO motion (ts, moving_s, device) VALUES (?,?,?)", (now, round(moving_s, 3), dev))
+    cutoff = now - RETENTION
+    db.execute("DELETE FROM sessions WHERE ts < ?", (cutoff,))
+    db.execute("DELETE FROM motion WHERE ts < ?", (cutoff,))
+    db.commit()
+
+
+def load_sessions(db, since, device):
+    cols = ("ts", "kind", "fingers", "duration", "dist", "peak", "dx", "dy", "flag", "device")
+    rows = db.execute(
+        "SELECT ts,kind,fingers,duration,dist,peak,dx,dy,flag,device "
+        "FROM sessions WHERE ts >= ? AND device = ? ORDER BY ts",
+        (since, device),
+    ).fetchall()
+    return [dict(zip(cols, row)) for row in rows]
+
+
+def load_moving_seconds(db, since, device):
+    row = db.execute(
+        "SELECT COALESCE(SUM(moving_s), 0.0) FROM motion WHERE ts >= ? AND device = ?",
+        (since, device),
+    ).fetchone()
+    return float(row[0] or 0.0)
+
+
+# ---- pure one-change-per-pass optimizer & judge ---------------------------
+def rates(sessions):
+    moves = [s for s in sessions if s["kind"] == "move"]
+    long_moves = [s for s in moves if s["dist"] >= LONG_MOVE_MM]
+    corrections = [s for s in moves if s["flag"] == "correction"]
+    restrokes = [s for s in moves if s["flag"] == "restroke"]
+    scrolls = [s for s in sessions if s["kind"] == "scroll"]
+    scroll_corr = [s for s in scrolls if s["flag"] == "scrollCorrection"]
+    scroll_rep = [s for s in scrolls if s["flag"] == "scrollRestroke"]
+
+    def ratio(n, d):
+        return n / d if d else 0.0
+
+    return {
+        "sessions": len(sessions),
+        "moves": len(moves),
+        "longMoves": len(long_moves),
+        "corrections": len(corrections),
+        "restrokes": len(restrokes),
+        "correctionRate": ratio(len(corrections), len(long_moves)),
+        "restrokeRate": ratio(len(restrokes), len(long_moves)),
+        "scrolls": len(scrolls),
+        "scrollReversalRate": ratio(len(scroll_corr), len(scrolls)),
+        "scrollRestrokeRate": ratio(len(scroll_rep), len(scrolls)),
+    }
+
+
+def watch_for(key, direction):
+    """Define the keep/undo criteria the next pass uses to judge one change. Pure."""
+    if key == "sensitivity":
+        if direction == "down":
+            return {
+                "target": "correctionRate",
+                "guard": [],
+                "opposite": {"metric": "restrokeRate", "threshold": RESTROKE_TRIGGER},
+                "domain": "pointer",
+            }
+        return {
+            "target": "restrokeRate",
+            "guard": [],
+            "opposite": {"metric": "correctionRate", "threshold": OVERSHOOT_TRIGGER},
+            "domain": "pointer",
+        }
+    if key == "scroll_factor":
+        if direction == "down":
+            return {
+                "target": "scrollReversalRate",
+                "guard": [],
+                "opposite": {"metric": "scrollRestrokeRate", "threshold": SCROLL_RESTROKE_TRIGGER},
+                "domain": "scroll",
+            }
+        return {
+            "target": "scrollRestrokeRate",
+            "guard": [],
+            "opposite": {"metric": "scrollReversalRate", "threshold": SCROLL_REVERSAL_TRIGGER},
+            "domain": "scroll",
+        }
+    return {
+        "target": None,
+        "guard": ["correctionRate", "restrokeRate"],
+        "opposite": None,
+        "domain": "pointer",
+    }
+
+
+def fmt_setting(key, value, scroll_default=1.0):
+    if value is None or value == "":
+        return "Default"
+    if key == "sensitivity":
+        return f"x{float(value) + 1.0:.2f}"
+    if key == "scroll_factor":
+        base = float(scroll_default) if scroll_default and float(scroll_default) > 0 else 1.0
+        return f"x{float(value) / base:.2f}"
+    return str(value)
+
+
+def judge(entry, after, moving_seconds):
+    """Judge the last applied pass once after sufficient new evidence. Pure."""
+    if entry.get("undo"):
+        return {"judgement": "kept", "reason": "An undo restores a previously judged value; it is not re-judged."}
+    watch = entry.get("watch") or {}
+    domain = watch.get("domain") or ("scroll" if (entry.get("changes") or [{}])[0].get("key") == "scroll_factor" else "pointer")
+    if domain == "scroll":
+        if after["scrolls"] < JUDGE_SCROLLS:
+            return {
+                "judgement": "watching",
+                "reason": f"{after['scrolls']} of {JUDGE_SCROLLS} scrolls seen since the change was applied.",
+            }
+    else:
+        if after["moves"] < JUDGE_MOVES or moving_seconds < JUDGE_SECONDS:
+            return {
+                "judgement": "watching",
+                "reason": (
+                    f"{after['moves']} of {JUDGE_MOVES} moves and "
+                    f"{moving_seconds:.0f} of {JUDGE_SECONDS:.0f} s of movement seen since it was applied."
+                ),
+            }
+
+    before = entry.get("evidence") or {}
+
+    def pct(v):
+        return f"{float(v or 0) * 100:.0f}%"
+
+    for metric in watch.get("guard") or []:
+        b, a = float(before.get(metric) or 0), float(after.get(metric) or 0)
+        name, of = METRIC_NAMES.get(metric, (metric, "moves"))
+        if a - b > WORSE_BY:
+            return {
+                "judgement": "undo",
+                "reason": f"{name.capitalize()} rose from {pct(b)} to {pct(a)} of {of} over the {after['moves']} moves since it was applied.",
+            }
+
+    opp = watch.get("opposite")
+    if opp:
+        b, a = float(before.get(opp["metric"]) or 0), float(after.get(opp["metric"]) or 0)
+        name, of = METRIC_NAMES.get(opp["metric"], (opp["metric"], "moves"))
+        if a > opp["threshold"] >= b:
+            return {
+                "judgement": "undo",
+                "reason": f"Opposite signal appeared: {name} rose from {pct(b)} to {pct(a)} of {of} (past {pct(opp['threshold'])}).",
+            }
+
+    target = watch.get("target")
+    if target:
+        b, a = float(before.get(target) or 0), float(after.get(target) or 0)
+        name, of = METRIC_NAMES.get(target, (target, "moves"))
+        sample_n = after["scrolls"] if domain == "scroll" else after["moves"]
+        sample_unit = "scrolls" if domain == "scroll" else "moves"
+        if a > b - HELPED_BY:
+            return {
+                "judgement": "undo",
+                "reason": f"{name.capitalize()} did not improve ({pct(b)} before vs {pct(a)} over {sample_n} {sample_unit}). Undoing this nudge.",
+            }
+        return {
+            "judgement": "kept",
+            "reason": f"{name.capitalize()} dropped from {pct(b)} to {pct(a)} of {of} over {sample_n} {sample_unit}.",
+        }
+
+    return {"judgement": "kept", "reason": f"Rates stayed healthy over {after['moves']} moves since it was applied."}
+
+
+def revert_changes(head, reason, ts, scroll_default=1.0):
+    out = []
+    for c in head:
+        key = c["key"]
+        label = c.get("label", KEY_LABELS.get(key, key))
+        back = c.get("from")
+        out.append({
+            "key": key,
+            "label": label,
+            "from": c.get("to"),
+            "to": back,
+            "direction": "undo",
+            "undo": True,
+            "reverts": ts,
+            "displayFrom": fmt_setting(key, c.get("to"), scroll_default),
+            "displayTo": fmt_setting(key, back, scroll_default),
+            "reason": f"{reason} Restoring {label} to {fmt_setting(key, back, scroll_default)}.",
+        })
+    return out
+
+
+def device_log(log, device):
+    return [e for e in (log or []) if e.get("device") == device]
+
+
+def propose(current, sessions, moving_seconds, log=None, now=None):
+    """Propose at most one bounded setting change from observed touchpad behavior. Pure.
+
+    current: {device, sensitivity, scroll_factor, scroll_default, accel_profile}
+    """
+    now = time.time() if now is None else now
+    device = str(current.get("device") or "")
+    sens = float(current.get("sensitivity") if current.get("sensitivity") is not None else 0.0)
+    scroll_def = float(current.get("scroll_default") or 1.0)
+    if scroll_def <= 0:
+        scroll_def = 1.0
+    scroll = float(current.get("scroll_factor") if current.get("scroll_factor") is not None else scroll_def)
+    accel = str(current.get("accel_profile") or "")
+
+    r = rates(sessions)
+    enough_ptr = moving_seconds >= MIN_MOVING_SECONDS and r["moves"] >= MIN_MOVES and r["longMoves"] >= MIN_LONG_MOVES
+    enough_scroll = r["scrolls"] >= MIN_SCROLLS
+    enough = enough_ptr or enough_scroll
+    if (moving_seconds >= 1800 and r["longMoves"] >= 600) or r["scrolls"] >= 160:
+        confidence = "high"
+    elif enough:
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    def current_value(key):
+        if key == "sensitivity":
+            return sens
+        if key == "scroll_factor":
+            return scroll
+        if key == "accel_profile":
+            return accel
+        return None
+
+    def matches_applied(change):
+        cur = current_value(change["key"])
+        target = change.get("to")
+        if change["key"] == "accel_profile":
+            return str(cur or "") == str(target or "")
+        try:
+            return abs(float(cur) - float(target)) <= 1e-3
+        except (TypeError, ValueError):
+            return cur == target
+
+    # 0. Judge the last applied pass first.
+    previous, hold = None, None
+    mine = device_log(log, device)
+    applied = [e for e in mine if e.get("applied")]
+    if applied:
+        last = applied[-1]
+        after_sessions = [s for s in sessions if s["ts"] >= last["ts"]]
+        after = rates(after_sessions)
+        stored = last.get("judgement")
+        j = {"judgement": stored, "reason": last.get("judgeReason", "")} if stored else judge(last, after, moving_seconds)
+        head = last.get("changes") or []
+        if j["judgement"] in ("watching", "undo") and head and not all(matches_applied(c) for c in head):
+            j = {"judgement": "overridden", "reason": "You adjusted this setting by hand after the pass; leaving your choice alone."}
+        previous = {
+            "ts": last["ts"],
+            "changes": head,
+            "before": last.get("evidence") or {},
+            "after": last.get("after") or after,
+            "judgement": j["judgement"],
+            "reason": j["reason"],
+            "undo": bool(last.get("undo")),
+            "summary": ", ".join(
+                f"{c.get('label', c['key'])} {fmt_setting(c['key'], c.get('from'), scroll_def)} -> {fmt_setting(c['key'], c.get('to'), scroll_def)}"
+                for c in head
+            ),
+        }
+        if last.get("undo") and last.get("hold"):
+            hold = last["hold"]
+
+    candidates, notes = [], []
+
+    # 1. Pointer speed (sensitivity) and acceleration profile.
+    if enough_ptr:
+        ptr_down = r["correctionRate"] > OVERSHOOT_TRIGGER
+        ptr_up = r["restrokeRate"] > RESTROKE_TRIGGER
+        if ptr_down and ptr_up:
+            if accel == "flat":
+                candidates.append({
+                    "key": "accel_profile",
+                    "rank": (0, 0),
+                    "records": [{
+                        "key": "accel_profile",
+                        "label": KEY_LABELS["accel_profile"],
+                        "from": "flat",
+                        "to": "adaptive",
+                        "direction": "shape",
+                        "displayFrom": "flat",
+                        "displayTo": "adaptive",
+                        "reason": (
+                            f"Overshoots ({r['correctionRate']*100:.0f}%) and re-strokes ({r['restrokeRate']*100:.0f}%) "
+                            "both run high on flat acceleration; adaptive slows small corrections while speeding long swipes."
+                        ),
+                    }],
+                })
+            else:
+                notes.append(
+                    f"Overshoots ({r['correctionRate']*100:.0f}%) and re-strokes ({r['restrokeRate']*100:.0f}%) "
+                    "both run high; they cancel, so pointer speed is left alone this pass."
+                )
+        elif ptr_down:
+            new_sens = round(max(SENS_MIN, sens - SENS_STEP), 3)
+            if abs(new_sens - sens) >= 0.01:
+                candidates.append({
+                    "key": "sensitivity",
+                    "rank": (1, -r["correctionRate"]),
+                    "records": [{
+                        "key": "sensitivity",
+                        "label": KEY_LABELS["sensitivity"],
+                        "from": round(sens, 3),
+                        "to": new_sens,
+                        "direction": "down",
+                        "displayFrom": fmt_setting("sensitivity", sens),
+                        "displayTo": fmt_setting("sensitivity", new_sens),
+                        "reason": f"{r['correctionRate']*100:.0f}% of long moves ended in an overshoot correction; cursor is moving too far.",
+                    }],
+                })
+        elif ptr_up:
+            new_sens = round(min(SENS_MAX, sens + SENS_STEP), 3)
+            if abs(new_sens - sens) >= 0.01:
+                candidates.append({
+                    "key": "sensitivity",
+                    "rank": (1, -r["restrokeRate"]),
+                    "records": [{
+                        "key": "sensitivity",
+                        "label": KEY_LABELS["sensitivity"],
+                        "from": round(sens, 3),
+                        "to": new_sens,
+                        "direction": "up",
+                        "displayFrom": fmt_setting("sensitivity", sens),
+                        "displayTo": fmt_setting("sensitivity", new_sens),
+                        "reason": f"{r['restrokeRate']*100:.0f}% of long moves needed an immediate re-stroke; pad ran out before the cursor arrived.",
+                    }],
+                })
+
+    # 2. Scroll speed (scroll_factor).
+    if enough_scroll:
+        scr_down = r["scrollReversalRate"] > SCROLL_REVERSAL_TRIGGER
+        scr_up = r["scrollRestrokeRate"] > SCROLL_RESTROKE_TRIGGER
+        if scr_down and scr_up:
+            notes.append(
+                f"Scroll reversals ({r['scrollReversalRate']*100:.0f}%) and repeats ({r['scrollRestrokeRate']*100:.0f}%) "
+                "both run high; they cancel, so scroll speed is left alone this pass."
+            )
+        elif scr_down:
+            new_scroll = round(max(SCROLL_MIN, scroll * SCROLL_NUDGE_DOWN), 3)
+            if abs(new_scroll - scroll) >= 0.01:
+                candidates.append({
+                    "key": "scroll_factor",
+                    "rank": (2, -r["scrollReversalRate"]),
+                    "records": [{
+                        "key": "scroll_factor",
+                        "label": KEY_LABELS["scroll_factor"],
+                        "from": round(scroll, 3),
+                        "to": new_scroll,
+                        "direction": "down",
+                        "displayFrom": fmt_setting("scroll_factor", scroll, scroll_def),
+                        "displayTo": fmt_setting("scroll_factor", new_scroll, scroll_def),
+                        "reason": f"{r['scrollReversalRate']*100:.0f}% of scrolls were reversed right away; scrolling is overshooting.",
+                    }],
+                })
+        elif scr_up:
+            new_scroll = round(min(SCROLL_MAX, scroll * SCROLL_NUDGE_UP), 3)
+            if abs(new_scroll - scroll) >= 0.01:
+                candidates.append({
+                    "key": "scroll_factor",
+                    "rank": (2, -r["scrollRestrokeRate"]),
+                    "records": [{
+                        "key": "scroll_factor",
+                        "label": KEY_LABELS["scroll_factor"],
+                        "from": round(scroll, 3),
+                        "to": new_scroll,
+                        "direction": "up",
+                        "displayFrom": fmt_setting("scroll_factor", scroll, scroll_def),
+                        "displayTo": fmt_setting("scroll_factor", new_scroll, scroll_def),
+                        "reason": f"{r['scrollRestrokeRate']*100:.0f}% of scrolls were repeated immediately in the same direction; each scroll is too short.",
+                    }],
+                })
+
+    for cand in candidates:
+        for rec in cand["records"]:
+            rec.setdefault("watch", watch_for(rec["key"], rec["direction"]))
+    candidates.sort(key=lambda c: c["rank"])
+
+    # 3. Hold an undone nudge until as many new moves/scrolls ask for it again.
+    if hold:
+        need_moves = int(hold.get("moves") or 0)
+        need_scrolls = int(hold.get("scrolls") or 0)
+        is_scroll_hold = hold.get("key") == "scroll_factor"
+        still_held = (r["scrolls"] < need_scrolls) if is_scroll_hold else (r["moves"] < need_moves)
+        if still_held:
+            held = [c for c in candidates if c["key"] == hold.get("key") and c["records"][0].get("direction") == hold.get("direction")]
+            if held:
+                candidates = [c for c in candidates if c not in held]
+                lbl = held[0]["records"][0]["label"]
+                if is_scroll_hold:
+                    notes.append(f"{lbl} was undone; waiting for {need_scrolls - r['scrolls']} more scrolls before re-proposing.")
+                else:
+                    notes.append(f"{lbl} was undone; waiting for {need_moves - r['moves']} more moves before re-proposing.")
+
+    def as_queued(cand):
+        return [{
+            "key": c["key"], "label": c["label"], "from": c["from"], "to": c["to"],
+            "displayFrom": c.get("displayFrom"), "displayTo": c.get("displayTo"), "reason": c["reason"],
+        } for c in cand["records"]]
+
+    # 4. Enforce one change per pass.
+    changes, queued = [], []
+    if previous and previous["judgement"] == "watching":
+        verdict = "watching"
+        queued = [q for cand in candidates for q in as_queued(cand)]
+    elif previous and previous["judgement"] == "undo":
+        verdict = "undo"
+        changes = revert_changes(previous["changes"], previous["reason"], previous["ts"], scroll_def)
+        queued = [q for cand in candidates for q in as_queued(cand)]
+    elif candidates:
+        first = candidates[0]
+        changes = first["records"]
+        queued = [q for cand in candidates[1:] for q in as_queued(cand)]
+        verdict = "nudge"
+    else:
+        verdict = "nothing to change" if enough else "collecting"
+
+    return {
+        "device": device,
+        "verdict": verdict,
+        "confidence": confidence,
+        "changes": changes,
+        "queued": queued,
+        "notes": notes,
+        "evidence": dict(r, movingSeconds=round(moving_seconds, 1)),
+        "previous": previous,
+        "now": now,
+    }
+
+
+def should_auto_apply(proposal, auto_enabled):
+    """Auto mode applies one medium/high-confidence nudge or undo per pass. Pure."""
+    return bool(
+        auto_enabled
+        and proposal.get("changes")
+        and proposal.get("confidence") in ("medium", "high")
+        and proposal.get("verdict") in ("nudge", "undo")
+    )
+
+
+def change_signature(changes):
+    return hashlib.sha1(
+        json.dumps(sorted([str(c["key"]), str(c.get("to"))] for c in (changes or []))).encode()
+    ).hexdigest()[:12]
+
+
+def summarize_changes(changes, scroll_default=1.0, undo=False):
+    prefix = "Undid " if undo else ""
+    parts = []
+    for c in changes or []:
+        label = c.get("label", KEY_LABELS.get(c["key"], c["key"]))
+        f_txt = c.get("displayFrom") or fmt_setting(c["key"], c.get("from"), scroll_default)
+        t_txt = c.get("displayTo") or fmt_setting(c["key"], c.get("to"), scroll_default)
+        parts.append(f"{label} {f_txt} -> {t_txt}")
+    return prefix + ", ".join(parts)
+
+
+def settle(log, proposal):
+    """Persist a settled judgement on the last applied pass once, so it is never re-judged."""
+    prev = proposal.get("previous")
+    if not prev or prev["judgement"] == "watching":
+        return False
+    mine = [e for e in device_log(log, proposal.get("device")) if e.get("applied")]
+    if not mine or mine[-1].get("judgement"):
+        return False
+    mine[-1].update({
+        "judgement": prev["judgement"],
+        "judgeReason": prev["reason"],
+        "judgedTs": proposal["now"],
+        "after": prev["after"],
+    })
+    return True
+
+
+# ---- integration with bin/indrop ------------------------------------------
+def indrop_list_devices():
+    r = subprocess.run([sys.executable, str(INDROP_BIN), "list"], capture_output=True, text=True, timeout=15, check=False)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "indrop list failed").strip()[:200])
+    data = json.loads(r.stdout or "{}")
+    if not data.get("ok"):
+        raise RuntimeError(str(data.get("error") or "indrop list returned error"))
+    return [d for d in data.get("devices", []) if d.get("kind") == "touchpad"]
+
+
+def apply_via_indrop(device_id, changes):
+    """Apply each change through bin/indrop's own validated set/reset path."""
+    for c in changes:
+        key = c["key"]
+        val = c.get("to")
+        if key == "accel_profile" and not val:
+            cmd = [sys.executable, str(INDROP_BIN), "reset", str(device_id), key]
+        else:
+            cmd = [sys.executable, str(INDROP_BIN), "set", str(device_id), key, str(val)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        if r.returncode != 0:
+            return False, (r.stdout or r.stderr or f"indrop exited {r.returncode}").strip()[:200]
+        try:
+            parsed = json.loads(r.stdout or "{}")
+            if not parsed.get("ok"):
+                return False, str(parsed.get("error") or "indrop refused change")
+        except ValueError:
+            pass
+    return True, ""
+
+
+def notify(title, body):
+    if shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "InDrop", "-i", "input-touchpad", title, body],
+            capture_output=True, timeout=5, check=False,
+        )
+
+
+def record_applied(device_id, changes, evidence, verdict, auto=False, by_user=False):
+    head = changes[0] if changes else {}
+    with file_lock(LOG_FILE):
+        log = load_log()
+        row = {
+            "ts": time.time(),
+            "applied": True,
+            "device": str(device_id),
+            "changes": changes,
+            "evidence": evidence or {},
+            "verdict": verdict,
+            "watch": head.get("watch"),
+            "auto": bool(auto),
+            "byUser": bool(by_user),
+        }
+        if head.get("undo"):
+            original = next((e for e in log if e.get("applied") and e.get("ts") == head.get("reverts")), None)
+            if original:
+                original["judgement"] = "undone"
+                original["judgeReason"] = (original.get("judgeReason") or "") + " Undone."
+            first = (original or {}).get("changes") or [{}]
+            orig_ev = (original or {}).get("evidence") or {}
+            row.update({
+                "undo": True,
+                "reverts": head.get("reverts"),
+                "watch": None,
+                "hold": {
+                    "key": first[0].get("key"),
+                    "direction": first[0].get("direction"),
+                    "moves": int(orig_ev.get("moves") or 0),
+                    "scrolls": int(orig_ev.get("scrolls") or 0),
+                },
+            })
+        log.append(row)
+        save_log(log)
+    return row
+
+
+def current_from_indrop_device(dev):
+    vals = dev.get("values") or {}
+    defs = dev.get("defaults") or {}
+    return {
+        "device": dev["id"],
+        "sensitivity": vals.get("sensitivity", 0.0),
+        "scroll_factor": vals.get("scroll_factor", defs.get("scroll_factor", 1.0)),
+        "scroll_default": defs.get("scroll_factor") or 1.0,
+        "accel_profile": vals.get("accel_profile") or "",
+    }
+
+
+def evaluate_device(db, dev, allow_auto=False, now=None):
+    now = time.time() if now is None else now
+    current = current_from_indrop_device(dev)
+    device_id = current["device"]
+    scroll_def = current["scroll_default"]
+    with file_lock(LOG_FILE):
+        log = load_log()
+        mine = device_log(log, device_id)
+        applied = [e for e in mine if e.get("applied")]
+        since = max(now - RETENTION, applied[-1]["ts"] if applied else 0.0)
+        sessions = load_sessions(db, since, device_id)
+        moving_s = load_moving_seconds(db, since, device_id)
+        p = propose(current, sessions, moving_s, mine, now)
+        if settle(log, p):
+            save_log(log)
+
+    st = load_state()
+    if allow_auto and should_auto_apply(p, st["autoApply"]):
+        ok, err = apply_via_indrop(device_id, p["changes"])
+        if ok:
+            row = record_applied(device_id, p["changes"], p["evidence"], p["verdict"], auto=True)
+            summary = summarize_changes(row["changes"], scroll_def, undo=bool(row.get("undo")))
+            reason = row["changes"][0].get("reason", "") if row["changes"] else ""
+            notify("InDrop tuned your trackpad", f"{summary}. {reason}")
+            p = dict(p, changes=[], verdict="applied")
+        else:
+            p = dict(p, notes=list(p.get("notes") or []) + [f"Auto-apply failed: {err}"])
+
+    log = load_log()
+    auto_rows = [e for e in device_log(log, device_id) if e.get("applied") and e.get("auto")]
+    auto_note = None
+    if auto_rows:
+        last_auto = auto_rows[-1]
+        sig = change_signature(last_auto.get("changes")) + "-" + str(int(last_auto["ts"]))
+        if st["seenAuto"].get(device_id) != sig:
+            auto_note = {
+                "ts": last_auto["ts"],
+                "signature": sig,
+                "undo": bool(last_auto.get("undo")),
+                "summary": summarize_changes(last_auto.get("changes"), scroll_def, undo=bool(last_auto.get("undo"))),
+                "reason": (last_auto.get("changes") or [{}])[0].get("reason", ""),
+            }
+
+    p["summary"] = summarize_changes(p.get("changes"), scroll_def, undo=(p.get("verdict") == "undo"))
+    p["signature"] = change_signature(p.get("changes"))
+    p["autoNote"] = auto_note
+    return p
+
+
+def service_status():
+    if not shutil.which("systemctl"):
+        return "unavailable"
+    r = subprocess.run(["systemctl", "--user", "is-active", UNIT_NAME], capture_output=True, text=True, timeout=10, check=False)
+    return r.stdout.strip() or "inactive"
+
+
+def probe_touchpad_access():
+    pads = discover_touchpads()
+    readable, denied = [], []
+    for p in pads:
+        try:
+            fd = os.open(p["node"], os.O_RDONLY | os.O_NONBLOCK)
+            os.close(fd)
+            readable.append(p["device"])
+        except OSError as e:
+            if e.errno == errno.EACCES:
+                denied.append(p["device"])
+    if not pads:
+        access = "no-touchpad"
+    elif readable:
+        access = "ok"
+    elif denied:
+        access = "denied"
+    else:
+        access = "unavailable"
+    return access, len(pads), readable, denied
+
+
+def write_status_snapshot(db, allow_auto=False):
+    st = load_state()
+    access, pad_count, _, _ = probe_touchpad_access()
+    hints = {}
+    try:
+        devs = indrop_list_devices()
+    except Exception:
+        devs = []
+    for dev in devs:
+        hints[dev["id"]] = evaluate_device(db, dev, allow_auto=allow_auto)
+    snap = {
+        "enabled": st["enabled"],
+        "autoApply": st["autoApply"],
+        "service": service_status(),
+        "access": access,
+        "padCount": pad_count,
+        "devices": hints,
+        "updatedAt": time.time(),
+    }
+    atomic_write_json(STATUS_FILE, snap)
+    return snap
+
+
+# ---- systemd service & touchpad-only udev permissions ---------------------
+def unit_text(script_path):
+    return (
+        "[Unit]\n"
+        "Description=InDrop opt-in adaptive trackpad tuner\n"
+        "After=graphical-session.target\n"
+        "PartOf=graphical-session.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={shlex.quote(sys.executable)} {shlex.quote(str(script_path))} daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "UMask=0077\n"
+        "Nice=10\n"
+        "NoNewPrivileges=yes\n\n"
+        "[Install]\n"
+        "WantedBy=graphical-session.target\n"
+    )
+
+
+def cmd_enable():
+    with file_lock(STATE_FILE):
+        st = load_state()
+        st["enabled"] = True
+        save_state(st)
+    units = Path.home() / ".config" / "systemd" / "user"
+    units.mkdir(parents=True, exist_ok=True)
+    unit_file = units / UNIT_NAME
+    unit_file.write_text(unit_text(Path(__file__).resolve()), encoding="utf-8")
+    for args in (["daemon-reload"], ["enable", "--now", UNIT_NAME], ["restart", UNIT_NAME]):
+        r = subprocess.run(["systemctl", "--user"] + args, capture_output=True, text=True, timeout=30, check=False)
+        if r.returncode != 0:
+            raise RuntimeError("systemctl --user " + " ".join(args) + ": " + (r.stderr.strip() or "failed"))
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+def cmd_disable():
+    with file_lock(STATE_FILE):
+        st = load_state()
+        st["enabled"] = False
+        st["autoApply"] = False
+        save_state(st)
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", UNIT_NAME], capture_output=True, timeout=30, check=False)
+    unit_file = Path.home() / ".config" / "systemd" / "user" / UNIT_NAME
+    try:
+        unit_file.unlink()
+    except FileNotFoundError:
+        pass
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30, check=False)
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+def cmd_auto(on):
+    with file_lock(STATE_FILE):
+        st = load_state()
+        st["autoApply"] = bool(on)
+        save_state(st)
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "autoApply": bool(on), "status": snap}
+
+
+def _run_pkexec(script, what):
+    if not shutil.which("pkexec"):
+        raise RuntimeError("pkexec is not installed")
+    try:
+        r = subprocess.run(["pkexec", "sh", "-c", script], capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Authorization prompt did not complete.")
+    if r.returncode in (126, 127):
+        raise RuntimeError("Authorization cancelled; nothing changed.")
+    if r.returncode != 0:
+        raise RuntimeError(what + " failed: " + (r.stderr.strip().splitlines() or ["unknown error"])[-1][:160])
+
+
+def cmd_grant_access():
+    script = (
+        "set -e; umask 022; printf %s " + shlex.quote(UDEV_RULE) + " > " + shlex.quote(str(UDEV_RULE_PATH))
+        + "; udevadm control --reload; udevadm trigger --subsystem-match=input --action=change; udevadm settle --timeout=5 || true"
+    )
+    _run_pkexec(script, "Installing udev rule")
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+def cmd_revoke_access():
+    script = (
+        "set -e; rm -f " + shlex.quote(str(UDEV_RULE_PATH))
+        + '; udevadm control --reload; for n in /dev/input/event*; do '
+        'if udevadm info -q property -n "$n" 2>/dev/null | grep -q "^ID_INPUT_TOUCHPAD=1$"; then '
+        'setfacl -x "u:$PKEXEC_UID" "$n" 2>/dev/null || true; fi; done'
+    )
+    _run_pkexec(script, "Removing udev rule")
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+def cmd_apply(device_id):
+    devs = indrop_list_devices()
+    dev = next((d for d in devs if d["id"] == device_id), None)
+    if not dev:
+        raise ValueError("touchpad not found")
+    db = db_open()
+    try:
+        p = evaluate_device(db, dev, allow_auto=False)
+        if not p.get("changes"):
+            return {"ok": True, "applied": False, "message": "Nothing to apply right now."}
+        ok, err = apply_via_indrop(device_id, p["changes"])
+        if not ok:
+            raise RuntimeError(err)
+        record_applied(device_id, p["changes"], p["evidence"], p["verdict"], auto=False, by_user=True)
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "applied": True, "changes": p["changes"], "status": snap}
+
+
+def cmd_undo(device_id):
+    devs = indrop_list_devices()
+    dev = next((d for d in devs if d["id"] == device_id), None)
+    if not dev:
+        raise ValueError("touchpad not found")
+    current = current_from_indrop_device(dev)
+    log = load_log()
+    applied = [e for e in device_log(log, device_id) if e.get("applied")]
+    last = applied[-1] if applied else None
+    if not last or last.get("undo") or last.get("judgement") == "undone":
+        return {"ok": True, "undone": False, "message": "Nothing to undo."}
+    changes = revert_changes(last.get("changes") or [], "Undone by user.", last["ts"], current["scroll_default"])
+    if not changes:
+        return {"ok": True, "undone": False, "message": "Nothing to undo."}
+    ok, err = apply_via_indrop(device_id, changes)
+    if not ok:
+        raise RuntimeError(err)
+    record_applied(device_id, changes, {}, "undo", auto=False, by_user=True)
+    with file_lock(STATE_FILE):
+        st = load_state()
+        if last.get("auto"):
+            sig = change_signature(last.get("changes")) + "-" + str(int(last["ts"]))
+            st["seenAuto"][device_id] = sig
+            save_state(st)
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "undone": True, "changes": changes, "status": snap}
+
+
+def cmd_keep(device_id):
+    with file_lock(LOG_FILE):
+        log = load_log()
+        applied = [e for e in device_log(log, device_id) if e.get("applied")]
+        if applied and applied[-1].get("judgement") == "undo":
+            applied[-1]["judgement"] = "kept by user"
+            applied[-1]["judgeReason"] = (applied[-1].get("judgeReason") or "") + " Kept by user."
+            save_log(log)
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+def cmd_dismiss(device_id):
+    log = load_log()
+    auto_rows = [e for e in device_log(log, device_id) if e.get("applied") and e.get("auto")]
+    if auto_rows:
+        last_auto = auto_rows[-1]
+        sig = change_signature(last_auto.get("changes")) + "-" + str(int(last_auto["ts"]))
+        with file_lock(STATE_FILE):
+            st = load_state()
+            st["seenAuto"][device_id] = sig
+            save_state(st)
+    db = db_open()
+    try:
+        snap = write_status_snapshot(db, allow_auto=False)
+    finally:
+        db.close()
+    return {"ok": True, "status": snap}
+
+
+# ---- background daemon ----------------------------------------------------
+class Daemon:
+    def __init__(self):
+        self.pads = {}  # node -> (fd, Pad)
+        self.db = db_open()
+        self.running = True
+        self.last_scan = 0.0
+        self.last_flush = time.monotonic()
+        self.last_eval = time.monotonic() - EVAL_INTERVAL + 5.0
+
+    def _open_pad(self, info, now):
+        fd = os.open(info["node"], os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, EVIOCSCLOCKID(), struct.pack("i", CLOCK_MONOTONIC))
+        except OSError:
+            pass
+        axes = {
+            "x": abs_info(fd, ABS_MT_POSITION_X if info["multitouch"] else ABS_X) or abs_info(fd, ABS_X),
+            "y": abs_info(fd, ABS_MT_POSITION_Y if info["multitouch"] else ABS_Y) or abs_info(fd, ABS_Y),
+        }
+        return fd, Pad(info, axes, now)
+
+    def scan(self, now):
+        found = {p["node"]: p for p in discover_touchpads()}
+        for node in list(self.pads):
+            if node not in found:
+                fd, _ = self.pads.pop(node)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        for node, info in found.items():
+            if node in self.pads:
+                continue
+            try:
+                self.pads[node] = self._open_pad(info, now)
+            except OSError:
+                pass
+        self.last_scan = now
+
+    def flush(self):
+        all_sessions, motion = [], {}
+        for _, pad in self.pads.values():
+            ses, mov = pad.take_sessions()
+            all_sessions.extend(ses)
+            dev = pad.info.get("device")
+            if dev and mov > 0:
+                motion[dev] = motion.get(dev, 0.0) + mov
+        if all_sessions or motion:
+            record_batch(self.db, all_sessions, motion)
+        self.last_flush = time.monotonic()
+
+    def run(self):
+        def stop(_sig, _frame):
+            self.running = False
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        try:
+            while self.running:
+                now = time.monotonic()
+                if now - self.last_scan >= SCAN_INTERVAL:
+                    self.scan(now)
+                fds = [fd for fd, _ in self.pads.values()]
+                try:
+                    ready, _, _ = select.select(fds, [], [], 1.0) if fds else ([], [], [])
+                except OSError:
+                    ready = []
+                if not fds:
+                    time.sleep(1.0)
+                by_fd = {fd: (node, pad) for node, (fd, pad) in self.pads.items()}
+                for fd in ready:
+                    node, pad = by_fd[fd]
+                    try:
+                        chunk = os.read(fd, EVENT.size * 64)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            continue
+                        self.pads.pop(node, None)
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        continue
+                    for sec, usec, typ, code, val in EVENT.iter_unpack(chunk[: len(chunk) - (len(chunk) % EVENT.size)]):
+                        pad.feed(typ, code, val, sec + usec / 1e6)
+                now = time.monotonic()
+                for _, pad in self.pads.values():
+                    pad.tick(now)
+                if now - self.last_flush >= FLUSH_INTERVAL:
+                    self.flush()
+                if now - self.last_eval >= EVAL_INTERVAL:
+                    self.flush()
+                    try:
+                        write_status_snapshot(self.db, allow_auto=True)
+                    except Exception:
+                        pass
+                    self.last_eval = now
+        finally:
+            self.flush()
+            for fd, _ in self.pads.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.db.close()
+
+
+def main(argv):
+    os.umask(0o077)
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "daemon":
+            Daemon().run()
+            return 0
+        if cmd == "udev-rule":
+            print(UDEV_RULE, end="")
+            return 0
+        if cmd == "status":
+            db = db_open()
+            try:
+                snap = write_status_snapshot(db, allow_auto=False)
+            finally:
+                db.close()
+            if args:
+                res = {"ok": True, "device": snap["devices"].get(args[0]), "status": snap}
+            else:
+                res = {"ok": True, "status": snap}
+        elif cmd == "evaluate":
+            db = db_open()
+            try:
+                snap = write_status_snapshot(db, allow_auto=True)
+            finally:
+                db.close()
+            res = {"ok": True, "status": snap}
+        elif cmd == "enable":
+            res = cmd_enable()
+        elif cmd == "disable":
+            res = cmd_disable()
+        elif cmd == "auto-on":
+            res = cmd_auto(True)
+        elif cmd == "auto-off":
+            res = cmd_auto(False)
+        elif cmd == "apply" and len(args) == 1:
+            res = cmd_apply(args[0])
+        elif cmd == "undo" and len(args) == 1:
+            res = cmd_undo(args[0])
+        elif cmd == "keep" and len(args) == 1:
+            res = cmd_keep(args[0])
+        elif cmd == "dismiss" and len(args) == 1:
+            res = cmd_dismiss(args[0])
+        elif cmd == "grant-access":
+            res = cmd_grant_access()
+        elif cmd == "revoke-access":
+            res = cmd_revoke_access()
+        else:
+            print(__doc__)
+            return 2
+    except Exception as e:
+        res = {"ok": False, "error": str(e)}
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -103,7 +103,7 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 - Won't set DPI. That stays with the mouse or its maker's software.
 - Doesn't remap buttons or wheels yet. That's planned for v2.0 (see [Roadmap](#roadmap)). Until then, use Hyprland binds, a remapper, or the mouse's onboard profiles.
 - Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own files (`~/.config/hypr/indrop.lua` and `indrop.devices`).
-- Won't run in the background. Nothing runs while the dropdown is closed.
+- Won't run in the background by default. Nothing runs while the dropdown is closed unless you explicitly opt in to **Adaptive tuning** on a trackpad (which starts a lightweight user systemd unit and stops/removes it when turned back off).
 - Won't phone home. No telemetry. The only network use is the optional Solaar install, which goes through Omarchy's package installer and happens only if you say yes. Bug reports are opened in your browser for you to review, and never sent automatically (see [Reporting bugs](#reporting-bugs)).
 
 ## How it works
@@ -123,7 +123,16 @@ Command line:
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop status
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop keyboard-pointers show|hide
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop report [--url]             # versions, anonymized devices and settings, recent log
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop autotune status|enable|disable|auto-on|auto-off
 ```
+
+## Adaptive trackpad tuning (opt-in)
+
+Trackpads include an optional **Adaptive tuning** section (off by default, inspired by [Trackpad Pulse](https://github.com/nixfred/trackpad.pulse)) that watches how your hand uses the pad and tunes settings one step at a time:
+
+- **What it watches:** Strictly `ID_INPUT_TOUCHPAD=1` evdev nodes (never keyboards), computing physical millimeter movement to count overshoot corrections (long move followed immediately by a short reverse move), re-strokes (consecutive long moves in the same direction), scroll reversals, and repeated scrolls. If touchpad read permission is missing, the panel offers a one-click `pkexec` udev `uaccess` rule scoped solely to touchpads (with a matching `indrop autotune revoke-access`).
+- **One change per pass, judged by the next:** Each pass proposes at most one bounded nudge (`sensitivity` by ±0.08, `scroll_factor` by ×0.92 / ×1.10, or `flat -> adaptive` when overshoots and re-strokes both run high on flat acceleration). After enough fresh movement, the next pass keeps the change only if the target rate actually improved without triggering the opposite signal; otherwise it proposes (or applies in auto mode) an undo with a plain-English logged reason. Manual slider edits always win.
+- **Two opt-in levels:** Turn on **Adaptive tuning** to observe and review suggestions with Apply/Undo buttons, or also switch on **Auto-update settings** to apply confident passes automatically with a one-click Undo banner. Turning Adaptive tuning off stops and removes `indrop-autotune.service`.
 
 To open the panel from a keyboard shortcut, bind `omarchy-shell jmdco.indrop toggle` (also `open` and `close`).
 
