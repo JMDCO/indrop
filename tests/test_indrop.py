@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -120,6 +121,84 @@ class TestDeviceDiscoveryAndNaming(unittest.TestCase):
 
         self.assertEqual(len(devs), 1)
         self.assertEqual(devs[0]["role"], "keyboard-pointer")
+
+    def test_bluetooth_macro_mouse_stays_pointer_and_usb_keyboard_mouse_keys_stay_keyboard_pointer(self):
+        bt_mouse = [
+            {
+                "event": "event23",
+                "real": "/sys/devices/virtual/misc/uhid/0005:3434:D048.0008/input/input23",
+                "name": "Keychron M5 8K Mouse",
+                "internal": "keychron-m5-8k-mouse",
+                "props": {"ID_INPUT_MOUSE": "1", "ID_BUS": "bluetooth"},
+                "rel": {0, 1, 8},
+                "keys": {0x110, 0x111, 0x112},
+                "buttonpad": False,
+                "iface": 0,
+                "group": "5/3434/d048:bt/84:9e:56:9c:8a:52",
+            },
+            {
+                "event": "event24",
+                "real": "/sys/devices/virtual/misc/uhid/0005:3434:D048.0008/input/input24",
+                "name": "Keychron M5 8K Keyboard",
+                "internal": "keychron-m5-8k-keyboard",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_BUS": "bluetooth"},
+                "rel": set(),
+                "keys": set(),
+                "buttonpad": False,
+                "iface": 0,
+                "group": "5/3434/d048:bt/84:9e:56:9c:8a:52",
+            },
+        ]
+        usb_keyboard = [
+            {
+                "event": "event3",
+                "real": "/sys/devices/pci0000:00/0000:00:08.3/0000:c8:00.0/usb3/3-4/3-4:1.0/0003:3434:0522.0001/input/input3",
+                "name": "Keychron Keychron C2 Pro 8K",
+                "internal": "keychron-keychron-c2-pro-8k",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_BUS": "usb"},
+                "rel": set(),
+                "keys": set(),
+                "buttonpad": False,
+                "iface": 0,
+                "group": "3/3434/522:usb-0000:c8:00.0-4",
+            },
+            {
+                "event": "event5",
+                "real": "/sys/devices/pci0000:00/0000:00:08.3/0000:c8:00.0/usb3/3-4/3-4:1.2/0003:3434:0522.0005/input/input7",
+                "name": "Keychron Keychron C2 Pro 8K Mouse",
+                "internal": "keychron-keychron-c2-pro-8k-mouse",
+                "props": {"ID_INPUT_MOUSE": "1", "ID_BUS": "usb"},
+                "rel": {0, 1, 8},
+                "keys": {0x110, 0x111, 0x112},
+                "buttonpad": False,
+                "iface": 2,
+                "group": "3/3434/522:usb-0000:c8:00.0-4",
+            },
+            {
+                "event": "event9",
+                "real": "/sys/devices/pci0000:00/0000:00:08.3/0000:c8:00.0/usb3/3-4/3-4:1.2/0003:3434:0522.0005/input/input10",
+                "name": "Keychron Keychron C2 Pro 8K Keyboard",
+                "internal": "keychron-keychron-c2-pro-8k-keyboard",
+                "props": {"ID_INPUT_KEYBOARD": "1", "ID_BUS": "usb"},
+                "rel": set(),
+                "keys": set(),
+                "buttonpad": False,
+                "iface": 2,
+                "group": "3/3434/522:usb-0000:c8:00.0-4",
+            },
+        ]
+        hypr = {"mice": [
+            {"name": "keychron-m5-8k-mouse"},
+            {"name": "keychron-keychron-c2-pro-8k-mouse"},
+        ]}
+        with mock.patch.object(self.mod, "scan_evdev", return_value=bt_mouse + usb_keyboard),              mock.patch.object(self.mod, "hypr_devices", return_value=hypr),              mock.patch.object(self.mod, "power_supplies", return_value=[]),              mock.patch.object(self.mod, "bluez_info", return_value=(None, None)),              mock.patch.object(self.mod, "solaar_batteries", return_value={}):
+            devs, _ = self.mod.build_devices()
+
+        by_name = {d["name"]: d for d in devs}
+        self.assertEqual(by_name["Keychron M5 8K"]["role"], "pointer")
+        c2 = [d for d in devs if "C2 Pro 8K" in d["name"]]
+        self.assertEqual(len(c2), 1)
+        self.assertEqual(c2[0]["role"], "keyboard-pointer")
 
     def test_base_name_prefers_touchpad_and_ignores_generic_control_nodes(self):
         nodes = [
@@ -548,7 +627,16 @@ class TestQmlWidgetLogic(unittest.TestCase):
             self.skipTest("node/bun not installed on PATH")
         qml = read_text(QML_WIDGET)
         self.assertNotIn("Repeater {\n          model: root.currentDevice", qml)
-        self.assertIn("slider.dragging ? sr.snapDrag(v) : sr.snap(sr.fromSlider(v))", qml)
+        # Verified BarWidget: local DragSlider, pointer snap on drag/release,
+        # apply only on release, dedicated WheelHandler, KeyboardPanel popup.
+        self.assertIn("component DragSlider: Item {", qml)
+        self.assertIn("preventStealing: true", qml)
+        self.assertIn("WheelHandler {", qml)
+        self.assertIn("KeyboardPanel {", qml)
+        self.assertNotIn("slider.dragging ? sr.snapDrag(v) : sr.snap(sr.fromSlider(v))", qml)
+        self.assertIn("var shown = sr.snapDrag(v)", qml)
+        self.assertIn("The value is applied once, on release.", qml)
+        self.assertRegex(qml, r"onReleased: function\(v\) \{\n\s*var shown = sr\.snapDrag\(v\)")
         self.assertIn('job.op === "install-hypr"', qml)
         self.assertIn("function pumpSolaar()", qml)
 
@@ -659,6 +747,37 @@ console.log("QML_JS_OK")
         r = subprocess.run([js_exe, "-e", js_harness], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("QML_JS_OK", r.stdout)
+
+
+
+class TestAtomicWrite(unittest.TestCase):
+    def test_atomic_write_follows_symlink_and_preserves_mode(self):
+        mod = load_indrop()
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "hyprland.lua")
+            link = os.path.join(d, "linked-hyprland.lua")
+            write_text(target, "old\n")
+            os.chmod(target, 0o644)
+            os.symlink(target, link)
+
+            mod.atomic_write(link, "new\n")
+
+            self.assertTrue(os.path.islink(link), "symlink was replaced by a regular file")
+            self.assertEqual(os.path.realpath(link), os.path.realpath(target))
+            self.assertEqual(read_text(target), "new\n")
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o644)
+
+            fresh = os.path.join(d, "fresh.conf")
+            mod.atomic_write(fresh, "created\n")
+            self.assertEqual(read_text(fresh), "created\n")
+            self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o644)
+
+            private = os.path.join(d, "state.json")
+            write_text(private, "{}\n")
+            os.chmod(private, 0o600)
+            mod.atomic_write(private, '{"a": 1}\n')
+            self.assertEqual(read_text(private), '{"a": 1}\n')
+            self.assertEqual(stat.S_IMODE(os.stat(private).st_mode), 0o600)
 
 
 if __name__ == "__main__":

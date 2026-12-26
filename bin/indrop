@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,17 +115,28 @@ def file_lock(path):
 
 
 def atomic_write(path, content):
-    """Write content to a unique temp file in the same directory and atomically replace path."""
-    parent = os.path.dirname(os.path.abspath(path))
+    """Write content to a unique temp file beside the real target and atomically replace it.
+
+    Follows symlinks so a symlinked dotfile (for example hyprland.lua) is updated
+    in place instead of being replaced by a regular file. Keeps the target's
+    existing permissions; a new file gets 0o644 instead of mkstemp's 0o600.
+    """
+    target = os.path.realpath(path)
+    parent = os.path.dirname(target)
     os.makedirs(parent, exist_ok=True)
-    base = os.path.basename(path)
+    base = os.path.basename(target)
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        mode = 0o644
     fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        os.replace(tmp, target)
     except Exception:
         try:
             os.unlink(tmp)
@@ -798,23 +810,26 @@ def build_devices():
         has_keyboard = any(n["props"].get("ID_INPUT_KEYBOARD") == "1" for n in members)
         product = (p.get("ID_MODEL_FROM_DATABASE") or "").strip()
         base_name = choose_base_name(members, pointers, main, kind)
-        first_iface = sorted(members, key=lambda n: n["iface"])[0]
+        def _node_order(n):
+            ev = n.get("event", "")
+            num = int(ev[5:]) if ev.startswith("event") and ev[5:].isdigit() else 999999
+            return (n["iface"], num)
+        first_iface = sorted(members, key=_node_order)[0]
         role = "pointer"
         if kind == "mouse" and has_keyboard:
             has_kbd_hint = any(KEYBOARD_HINT.search(n["name"] or "") for n in members) or bool(KEYBOARD_HINT.search(product))
             has_ptr_hint = bool(POINTER_HINT.search(base_name) or POINTER_HINT.search(product))
-            distinct_ifaces = len({n["iface"] for n in members}) > 1
             first_is_pure_mouse = (
-                distinct_ifaces
-                and node_kind(first_iface) == "mouse"
+                node_kind(first_iface) == "mouse"
                 and first_iface["props"].get("ID_INPUT_KEYBOARD") != "1"
+                and not KEYBOARD_HINT.search(first_iface["name"] or "")
             )
-            if has_ptr_hint and not has_kbd_hint:
+            if first_is_pure_mouse:
+                role = "pointer"  # primary interface is a pure mouse (e.g. BT/USB macro mice exposing a secondary Keyboard node)
+            elif has_ptr_hint and not has_kbd_hint:
                 role = "pointer"  # e.g. MMO mice whose macro keys use a keyboard interface
             elif has_kbd_hint:
                 role = "keyboard-pointer"  # a keyboard's mouse-keys interface
-            elif first_is_pure_mouse:
-                role = "pointer"
             # else: unnamed combo (e.g. cheap 2.4G mouse dongles that also expose a keyboard
             # interface for macro keys): treat as a real pointer so it never gets hidden.
         hnames = set()
