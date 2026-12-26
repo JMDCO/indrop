@@ -29,11 +29,13 @@ BarWidget {
   property bool solaarDismissed: false
   property bool loaded: false
   property string errorText: ""
+  property bool actionErrorActive: false
   property bool showKeyboardPointers: false
-  property var expanded: ({})
   property bool dragging: false
-  property bool editing: false
+  property int editingCount: 0
+  readonly property bool editing: editingCount > 0
   property int skippedRefreshes: 0
+  property var solaarQueue: []
 
   // Inline confirm for the whole-device reset: holds the id of the device
   // whose "Reset this device to defaults" button was clicked once, or "".
@@ -73,18 +75,34 @@ BarWidget {
       if (tabDevices[i].id === selectedId) return tabDevices[i]
     return tabDevices.length > 0 ? tabDevices[0] : null
   }
-  // Short tab label: drop the vendor (first word, or "Name Inc.") so tabs fit.
+  // Short tab label: drop the vendor (first word, multi-word brand, or "Name Inc.") so tabs fit.
   function tabLabel(d) {
     var n = String(d.name || "").trim()
     var m = n.match(/^\S+\s+(Inc\.?|Corp\.?|Ltd\.?|Co\.?)\s+(.+)$/)
     if (m) return m[2]
     var w = n.split(/\s+/)
-    while (w.length > 2 && w[0] === w[1]) w.shift()
+    while (w.length > 2 && w[0].toLowerCase() === w[1].toLowerCase()) w.shift()
+    // Drop known multi-word brands before single-word brands so we never leave
+    // fragments like "Master MM711" or "Microelectronics ELAN030D...".
+    var multiBrands = [
+      ["cooler", "master"],
+      ["elan", "microelectronics"],
+      ["pixart", "imaging"]
+    ]
+    var strippedMulti = false
+    for (var i = 0; i < multiBrands.length; i++) {
+      var mb = multiBrands[i]
+      if (w.length > mb.length && w[0].toLowerCase() === mb[0] && w[1].toLowerCase() === mb[1]) {
+        w.splice(0, mb.length)
+        strippedMulti = true
+        break
+      }
+    }
     // Only drop a leading brand name; "MX Master" must keep its "MX".
     var brands = ["logitech", "apple", "keychron", "razer", "microsoft", "corsair", "steelseries", "kensington",
                   "elecom", "hp", "dell", "lenovo", "asus", "glorious", "zowie", "pulsar", "lamzu", "ploopy",
-                  "synaptics", "elan", "wacom", "8bitdo", "hyperx", "roccat", "cooler", "redragon", "nulea"]
-    if (w.length > 1 && brands.indexOf(w[0].toLowerCase()) >= 0) w.shift()
+                  "synaptics", "elan", "wacom", "8bitdo", "hyperx", "roccat", "redragon", "nulea"]
+    if (!strippedMulti && w.length > 1 && brands.indexOf(w[0].toLowerCase()) >= 0) w.shift()
     // Bluetooth HID names often end in a redundant "Mouse" ("MX Master 3S M Mouse").
     if (w.length > 2 && /^mouse$/i.test(w[w.length - 1])) w.pop()
     return w.join(" ")
@@ -97,17 +115,6 @@ BarWidget {
     if (!listProc.running) listProc.running = true
   }
 
-  function isExpanded(d, index) {
-    if (expanded[d.id] !== undefined) return expanded[d.id]
-    return index === 0
-  }
-
-  function toggleExpanded(d, index) {
-    var e = Object.assign({}, expanded)
-    e[d.id] = !isExpanded(d, index)
-    expanded = e
-  }
-
   function localSet(devId, key, value) {
     var list = devices.slice()
     for (var i = 0; i < list.length; i++) {
@@ -115,6 +122,9 @@ BarWidget {
         var d = Object.assign({}, list[i])
         d.values = Object.assign({}, d.values)
         d.values[key] = value
+        var ov = (d.overridden || []).slice()
+        if (ov.indexOf(key) < 0) ov.push(key)
+        d.overridden = ov
         list[i] = d
       }
     }
@@ -123,22 +133,33 @@ BarWidget {
 
   function setValue(devId, key, value) {
     // While a slider is held, the slider itself shows the value; rebuilding
-    // the device list mid-drag would recreate the slider under the pointer.
+    // the device list mid-drag is unnecessary.
     if (!dragging) localSet(devId, key, value)
     var tag = devId + "|" + key
     var p = Object.assign({}, pending)
     p[tag] = { op: "set", id: devId, key: key, value: String(value) }
     pending = p
-    if (pendingOrder.indexOf(tag) < 0) pendingOrder = pendingOrder.concat([tag])
+    // Always move updated tag to the tail so a newer set never runs ahead of a queued reset.
+    pendingOrder = pendingOrder.filter(function(t) { return t !== tag }).concat([tag])
     pump()
   }
 
   function resetKeys(devId, keys) {
-    var tag = devId + "|reset|" + keys
+    var keyList = keys ? String(keys).split(",") : null
     var p = Object.assign({}, pending)
+    var order = pendingOrder.filter(function(t) {
+      var job = p[t]
+      if (!job || job.op !== "set" || job.id !== devId) return true
+      if (!keyList || keyList.indexOf(job.key) >= 0) {
+        delete p[t]
+        return false
+      }
+      return true
+    })
+    var tag = devId + "|reset|" + keys
     p[tag] = { op: "reset", id: devId, key: keys }
     pending = p
-    if (pendingOrder.indexOf(tag) < 0) pendingOrder = pendingOrder.concat([tag])
+    pendingOrder = order.filter(function(t) { return t !== tag }).concat([tag])
     pump()
   }
 
@@ -152,16 +173,20 @@ BarWidget {
     pending = p
     if (!job) { pump(); return }
     if (job.op === "set") actionProc.command = [backend, "set", job.id, job.key, job.value]
+    else if (job.op === "install-hypr") actionProc.command = [backend, "install-hypr"]
     else if (job.key) actionProc.command = [backend, "reset", job.id, job.key]
     else actionProc.command = [backend, "reset", job.id]
-    actionProc.needsRefresh = job.op === "reset"
+    actionProc.needsRefresh = job.op === "reset" || job.op === "install-hypr"
     actionProc.running = true
   }
 
   function installLoader() {
-    actionProc.command = [backend, "install-hypr"]
-    actionProc.needsRefresh = true
-    actionProc.running = true
+    var tag = "|install-hypr"
+    var p = Object.assign({}, pending)
+    p[tag] = { op: "install-hypr" }
+    pending = p
+    pendingOrder = pendingOrder.filter(function(t) { return t !== tag }).concat([tag])
+    pump()
   }
 
   function kindLabel(d) {
@@ -233,9 +258,18 @@ BarWidget {
   }
   function scrollShown(d) {
     var def = root.scrollDefault(d)
-    var cur = Number(d && d.values && d.values.scroll_factor)
-    if (!isFinite(cur)) cur = def
+    var raw = d && d.values ? d.values.scroll_factor : null
+    var cur = (raw === null || raw === undefined) ? NaN : Number(raw)
+    if (!isFinite(cur) || cur <= 0) cur = def
     return cur / def
+  }
+  function scrollMin(d) {
+    var def = root.scrollDefault(d)
+    return Math.min(1, Math.max(0.25, Math.ceil((0.05 / def) * 100) / 100))
+  }
+  function scrollMax(d) {
+    var def = root.scrollDefault(d)
+    return Math.max(1, Math.min(4, Math.floor((5 / def) * 100) / 100))
   }
   function shownToScroll(x, d) {
     var n = root.scrollDefault(d) * Number(x)
@@ -249,12 +283,20 @@ BarWidget {
       var r = JSON.parse(text)
       if (r && r.ok === false) {
         errorText = String(r.error || "error").slice(0, 200)
-        // The device list is probably stale (device swapped or unplugged): reload it now.
+        actionErrorActive = true
+        // The device list is probably stale (device swapped or unplugged): reload it now,
+        // keeping errorText visible until the user makes a successful change or reopens the card.
         Qt.callLater(refresh)
+      } else if (r && r.ok === true) {
+        errorText = ""
+        actionErrorActive = false
+      } else {
+        errorText = strings.t("error.backend")
+        actionErrorActive = true
       }
-      else errorText = ""
     } catch (e) {
-      errorText = ""
+      errorText = strings.t("error.backend")
+      actionErrorActive = true
     }
   }
 
@@ -264,19 +306,19 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (root.dragging || root.editing || actionProc.running || root.pendingOrder.length > 0) {
-          // A slider or field destroyed mid-drag (device unplugged) can leave these stuck,
-          // which would freeze the device list. Give up waiting after ~15 s.
+        if (actionProc.running || root.pendingOrder.length > 0) return
+        if (root.dragging || root.editing) {
+          // Safety valve if a drag or edit state was somehow left stuck: give up after ~15 s.
           if (++root.skippedRefreshes < 5) return
           root.dragging = false
-          root.editing = false
+          root.editingCount = 0
         }
         root.skippedRefreshes = 0
         try {
           var r = JSON.parse(text)
           if (!r.ok) { root.errorText = String(r.error || "").slice(0, 200); return }
           root.devices = (r.devices || []).slice(0, 32)
-          root.errorText = ""
+          if (!root.actionErrorActive) root.errorText = ""
           root.persisting = !!r.persisting
           root.logitech = !!r.logitech
           root.solaarInstalled = !!r.solaar
@@ -292,13 +334,24 @@ BarWidget {
 
   Process {
     id: solaarProc
-    onExited: Qt.callLater(root.refresh)
+    onExited: {
+      if (root.solaarQueue.length > 0) Qt.callLater(root.pumpSolaar)
+      else Qt.callLater(root.refresh)
+    }
+  }
+
+  function pumpSolaar() {
+    if (solaarProc.running || solaarQueue.length === 0) return
+    var nextCmd = solaarQueue[0]
+    solaarQueue = solaarQueue.slice(1)
+    solaarProc.command = nextCmd
+    solaarProc.running = true
   }
 
   function solaarAction(cmd) {
     if (cmd === "solaar-dismiss") solaarDismissed = true
-    solaarProc.command = [backend, cmd]
-    solaarProc.running = true
+    solaarQueue = solaarQueue.concat([[backend, cmd]])
+    pumpSolaar()
   }
   // "Report an issue": the backend prints a prefilled GitHub issue URL (versions, anonymized
   // device list, recent log). We only open it in the browser; nothing is sent from here.
@@ -321,8 +374,8 @@ BarWidget {
   }
   function setKeyboardPointers(show) {
     showKeyboardPointers = show
-    solaarProc.command = [backend, "keyboard-pointers", show ? "show" : "hide"]
-    solaarProc.running = true
+    solaarQueue = solaarQueue.concat([[backend, "keyboard-pointers", show ? "show" : "hide"]])
+    pumpSolaar()
   }
 
   Process {
@@ -343,7 +396,7 @@ BarWidget {
   }
 
   onPopupOpenChanged: {
-    if (popupOpen) { dragging = false; editing = false; skippedRefreshes = 0; refresh() }
+    if (popupOpen) { dragging = false; editingCount = 0; skippedRefreshes = 0; actionErrorActive = false; errorText = ""; refresh() }
     else cancelResetConfirm()
   }
 
@@ -380,7 +433,14 @@ BarWidget {
     required property Item host
     property string tipText: ""
     readonly property bool hostHot: !!host && (host.hot === true || host.containsMouse === true)
-    readonly property point hostPos: host ? host.mapToItem(column, 0, 0) : Qt.point(0, 0)
+    property point hostPos: Qt.point(0, 0)
+
+    function syncHostPos() {
+      if (host) hostPos = host.mapToItem(column, 0, 0)
+    }
+
+    onHostHotChanged: if (hostHot) syncHostPos()
+    onVisibleChanged: if (visible) syncHostPos()
 
     text: tipText
     visible: tipText !== "" && hostHot && host.visible
@@ -497,6 +557,7 @@ BarWidget {
   component SliderRow: Column {
     id: sr
     property string label: ""
+    property string deviceKey: ""
     property real value: 0
     property real minimum: 0
     property real maximum: 1
@@ -568,6 +629,19 @@ BarWidget {
       var t = String(s).trim()
       t = t.replace(/^[×xX+]/, "")
       t = t.replace(/[×xX]$/, "")
+      // Normalize localized digits (e.g. Persian ۰-۹, Bengali ০-৯) and decimal separators back to ASCII.
+      var zeroDigit = Commons.I18n.zeroDigit || "0"
+      if (zeroDigit !== "0") {
+        var z = zeroDigit.charCodeAt(0)
+        var out = ""
+        for (var i = 0; i < t.length; i++) {
+          var code = t.charCodeAt(i)
+          out += (code >= z && code <= z + 9) ? String(code - z) : t.charAt(i)
+        }
+        t = out
+      }
+      var dec = Commons.I18n.decimal || "."
+      if (dec !== ".") t = t.split(dec).join(".")
       t = t.replace(",", ".")
       if (t === "") return NaN
       var n = Number(t)
@@ -581,28 +655,35 @@ BarWidget {
       return Math.round(n * 100) / 100
     }
 
-    function commitTyped() {
-      var n = parseValue(editField.text)
+    function endEdit() {
+      if (!sr.editing) return
       sr.editing = false
-      root.editing = false
+      root.editingCount = Math.max(0, root.editingCount - 1)
+    }
+
+    function commitTyped() {
+      if (!sr.editing) return
+      var n = parseValue(editField.text)
+      endEdit()
       if (!isFinite(n)) return
       n = snap(n)
       sr.animateDisplay = true
       sr.displayNum = n
-      sr.moved(n)
       sr.released(n)
     }
 
     function cancelTyped() {
-      sr.editing = false
-      root.editing = false
+      if (!sr.editing) return
+      endEdit()
       editField.text = formatValue(sr.displayNum)
     }
 
     function beginEdit() {
       editField.text = formatValue(sr.displayNum)
-      sr.editing = true
-      root.editing = true
+      if (!sr.editing) {
+        sr.editing = true
+        root.editingCount = root.editingCount + 1
+      }
       Qt.callLater(function() {
         editField.forceActiveFocus()
         editField.selectAll()
@@ -610,6 +691,16 @@ BarWidget {
     }
 
     Component.onCompleted: {
+      displayNum = value
+      animateDisplay = true
+    }
+    Component.onDestruction: {
+      if (slider.dragging) root.dragging = false
+      endEdit()
+    }
+    onDeviceKeyChanged: {
+      endEdit()
+      animateDisplay = false
       displayNum = value
       animateDisplay = true
     }
@@ -707,15 +798,17 @@ BarWidget {
         tickCount: sr.tickCount
         onDraggingChanged: root.dragging = dragging
         onMoved: function(v) {
-          var shown = sr.snapDrag(v)
+          // Only snap to the default mark during pointer drag; wheel steps are
+          // smaller than snapZone and would otherwise stay trapped at x1.00.
+          var shown = slider.dragging ? sr.snapDrag(v) : sr.snap(sr.fromSlider(v))
           // Pull the knob onto the default mark too, so the snap is felt,
           // not just shown in the number.
           slider.liveValue = sr.toSlider(shown)
           sr.displayNum = shown
-          sr.moved(shown)
+          if (slider.dragging) sr.moved(shown)
         }
         onReleased: function(v) {
-          var shown = sr.snapDrag(v)
+          var shown = sr.snap(sr.fromSlider(v))
           sr.displayNum = shown
           sr.released(shown)
         }
@@ -869,9 +962,9 @@ BarWidget {
           anchors.right: batteryBox.left
           anchors.rightMargin: Style.space(8)
           spacing: Style.space(1)
-          Label { text: card.dev.name; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
+          Label { text: card.dev.name || ""; font.bold: true; font.pixelSize: Style.font.subtitle; width: parent.width }
           Item { width: 1; height: Style.space(7) }  // gap between the name line and the description
-          Dim { text: root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev); width: parent.width }
+          Dim { text: card.dev.kind ? (root.kindLabel(card.dev) + "  ·  " + root.capsLabel(card.dev)) : ""; width: parent.width }
         }
         Row {
           id: batteryBox
@@ -905,7 +998,7 @@ BarWidget {
 
       Dim {
         width: parent.width
-        visible: card.dev.role !== "pointer"
+        visible: !!card.dev.role && card.dev.role !== "pointer"
         text: strings.t("keyboardPointer.note")
       }
     }
@@ -914,6 +1007,7 @@ BarWidget {
     SectionBox {
       SliderRow {
         big: true
+        deviceKey: card.dev.id || ""
         origin: 1
         label: strings.t("setting.sensitivity")
         value: root.sensitivityShown(card.v.sensitivity)
@@ -950,10 +1044,11 @@ BarWidget {
 
       SliderRow {
         visible: card.has("scroll_factor")
+        deviceKey: card.dev.id || ""
         logarithmic: true
         origin: 1
-        minimum: 0.25
-        maximum: 4
+        minimum: root.scrollMin(card.dev)
+        maximum: root.scrollMax(card.dev)
         step: 0.05
         note: card.dev.kind === "touchpad" ? strings.t("setting.scroll_factor.hint") : ""
         label: strings.t("setting.scroll_factor")
@@ -973,13 +1068,28 @@ BarWidget {
         // Only for wheel-less pointers (trackballs and the like).
         visible: card.has("scroll_button") && !(card.dev.caps && card.dev.caps.verticalWheel)
         label: strings.t("setting.scroll_button")
-        value: card.v.scroll_method === "on_button_down" && card.v.scroll_button ? String(card.v.scroll_button) : "off"
+        value: {
+          if (card.v.scroll_method === "on_button_down") {
+            if (card.v.scroll_button) return String(card.v.scroll_button)
+            var hasMiddle = (card.dev.scrollButtons || []).some(function(b) { return b.code === 274 })
+            if (hasMiddle) return "274"
+          }
+          return "off"
+        }
         options: [{ value: "off", label: strings.t("scrollButton.off") }].concat((card.dev.scrollButtons || []).map(function(b) {
           return { value: String(b.code), label: strings.t("button." + b.label.toLowerCase().replace(/ /g, "")) }
         }))
         onPicked: function(x) {
-          if (x === "off") root.resetKeys(card.dev.id, "scroll_method,scroll_button")
-          else { root.setValue(card.dev.id, "scroll_method", "on_button_down"); root.setValue(card.dev.id, "scroll_button", Number(x)) }
+          var devId = card.dev.id
+          if (x === "off") {
+            if (card.dev.kind === "trackpoint" || (card.dev.defaults && card.dev.defaults.scroll_method === "on_button_down"))
+              root.setValue(devId, "scroll_method", "no_scroll")
+            else
+              root.resetKeys(devId, "scroll_method,scroll_button")
+          } else {
+            root.setValue(devId, "scroll_method", "on_button_down")
+            root.setValue(devId, "scroll_button", Number(x))
+          }
         }
       }
     }
@@ -1048,7 +1158,7 @@ BarWidget {
 
     Dim {
       width: parent.width
-      visible: card.open && card.dev.kind !== "touchpad" && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
+      visible: card.open && card.dev.kind !== "touchpad" && !!card.dev.caps && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
       text: strings.t("note.remap")
     }
 
@@ -1218,9 +1328,10 @@ BarWidget {
           }
         }
 
-        Repeater {
-          model: root.currentDevice ? [root.currentDevice] : []
-          delegate: DeviceCard {}
+        DeviceCard {
+          visible: root.currentDevice !== null
+          modelData: root.currentDevice || ({})
+          index: 0
         }
 
         Button {

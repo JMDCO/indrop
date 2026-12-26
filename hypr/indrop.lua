@@ -21,7 +21,7 @@ end
 local function num(lo, hi, integer)
   return function(v)
     local n = tonumber(v)
-    if not n or n < lo or n > hi then return nil end
+    if not n or not (n >= lo and n <= hi) then return nil end
     if integer and math.floor(n) ~= n then return nil end
     return n
   end
@@ -55,7 +55,8 @@ local file = io.open(data_file, "r")
 if not file then return end
 
 local devices, order = {}, {}
-for line in file:lines() do
+for raw_line in file:lines() do
+  local line = raw_line:gsub("\r$", "")
   if line ~= "" and line:sub(1, 1) ~= "#" then
     local name, key, value = line:match("^([^\t]+)\t([^\t]+)\t([^\t]*)$")
     local parse = key and keys[key]
