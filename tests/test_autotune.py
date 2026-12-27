@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -283,6 +284,16 @@ class TestQmlAndIndropWiring(unittest.TestCase):
                 XDG_STATE_HOME=os.path.join(td, "state"),
                 XDG_CONFIG_HOME=os.path.join(td, "config"),
                 XDG_CACHE_HOME=os.path.join(td, "cache"),
+            )
+            repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(repo, "addons", "catalog.json"), encoding="utf-8") as f:
+                entry = next(a for a in json.load(f)["addons"] if a["id"] == "trackpad-autotune")
+            cached = os.path.join(env["XDG_CACHE_HOME"], "indrop", "addons",
+                                  f"{entry['id']}-{entry['version']}.tar.gz")
+            subprocess.run(
+                [sys.executable, os.path.join(repo, "scripts", "build-addon.py"),
+                 "addons/trackpad-autotune", cached],
+                check=True, capture_output=True, text=True,
             )
             p_inst = subprocess.run([INDROP_BIN, "addons", "install", "trackpad-autotune"], env=env, capture_output=True, text=True)
             self.assertEqual(p_inst.returncode, 0, p_inst.stdout + p_inst.stderr)

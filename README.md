@@ -11,9 +11,20 @@
   </picture>
 </p>
 
-> **Public beta (v0.1.32).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list` helps a lot.
+> **Release candidate (v1.0-RC).** InDrop works well on the devices listed under [Tested devices](#tested-devices), but it hasn't seen much hardware yet. Expect rough edges, and please [open an issue](https://github.com/JMDCO/indrop/issues) with your device name and what went wrong. The output of `~/.config/omarchy/plugins/jmdco.indrop/bin/indrop list` helps a lot.
 
 A bar widget for [Omarchy](https://omarchy.org) 4.x that puts your pointer devices in a dropdown next to Bluetooth, Wi-Fi and volume. Click the icon, pick a device, and change its pointer speed and the other settings it supports. Changes apply instantly and, once saving is enabled, are saved per device, so they survive Hyprland reloads, Omarchy updates and theme switches.
+
+## New in v1.0-RC
+
+- **Optional quarter-step snapping:** each Pointer speed and Scroll speed slider has its own **Snap** checkbox, remembered per device. When checked, dragging or scrolling moves in 0.25 increments; you can still type an exact value. Slider marks show 0.25 increments to scale, with ×1.00 at the center of the standard ranges.
+- **Add-ons:** open the puzzle button in the header to manage **InDrop Add-ons** and **Companion Apps**.
+  - **InDrop Add-ons** add features inside InDrop. **Adaptive Trackpad Tuning** (Trackpad Auto-Tune), originally contributed by [@nixfred](https://github.com/nixfred) in [#7](https://github.com/JMDCO/indrop/pull/7), learns from touchpad gestures and suggests or optionally applies small tuning changes. It is installed disabled, and you choose when to enable it and grant touchpad access.
+  - **Companion Apps** are external tools for your devices, such as [Solaar](https://github.com/pwr-Solaar/Solaar) for Logitech devices. InDrop recommends matching apps for connected devices and lets you install, open, or uninstall them.
+  - Add-ons download only when you click **Install**. InDrop verifies the archive's SHA-256 and keeps it for quick reinstalls. **Clear Installer Cache** removes those saved archives without uninstalling anything.
+  - Uninstalling an InDrop add-on runs its uninstall hook and deletes the add-on. Adaptive Trackpad Tuning stops and removes its background service, but keeps its local history and touchpad permission so you can reinstall easily; use **Revoke access** before uninstalling if you also want to remove that permission.
+
+Want to build an add-on or add a companion app? See the [Add-on API and Authoring Guide](docs/ADDONS.md).
 
 ## Install
 
@@ -75,9 +86,9 @@ InDrop lists **pointer devices only**: mice, trackpads, trackpoints (the ThinkPa
 - A keyboard's built-in mouse function (mouse keys) is **hidden by default**. If you've set mouse keys up on your keyboard, use **Show keyboard mouse functions** at the bottom of the panel. The button only appears while such a keyboard is plugged in.
 - Cheap 2.4 GHz mice whose dongle also shows up as a keyboard are still listed as mice.
 - A device that connects over both USB and Bluetooth with the same hardware id (the Magic Trackpad 2, for example) shares one set of settings.
-- **Battery:** Bluetooth devices report through BlueZ. Logitech receiver mice get an exact percentage if [Solaar](https://github.com/pwr-Solaar/Solaar) is installed; InDrop offers to install it once, and you can say no. A receiver mouse that's off or asleep is marked as such.
+- **Battery:** Bluetooth devices report through BlueZ. Logitech receiver mice get an exact percentage if [Solaar](https://github.com/pwr-Solaar/Solaar) is installed; you can install Solaar from the Add-ons panel. A receiver mouse that's off or asleep is marked as such.
 - **Mouse DPI** is set on the mouse itself (its DPI button or the maker's software), not by InDrop. Pointer speed in InDrop works on top of whatever DPI the mouse is set to.
-- USB and Bluetooth pointers are picked up when they connect; the list rescans every few seconds while the dropdown is open. Nothing runs while it's closed.
+- USB and Bluetooth pointers are picked up when they connect; the list rescans every few seconds while the dropdown is open. The core panel does nothing while it's closed; optional add-ons may run background services only if you enable them.
 
 For each device it shows only the settings that apply:
 
@@ -94,7 +105,7 @@ For each device it shows only the settings that apply:
 | Left+right click for middle click (no middle button) | ✓ | ✓ (non-clickpads) | ✓ |
 | Hold a button and move to scroll | ✓ (if it has middle/side buttons) | | ✓ |
 
-Each slider is a multiplier in × notation, with ×1.00 marked as the default (at the center of the scale) and Slower / Faster labels at the ends. Pointer speed maps Hyprland's sensitivity (−1 to 1) onto ×0.00–×2.00, so ×1.00 is the default. Scroll speed is relative to your system default (`input:touchpad:scroll_factor` for trackpads, `input:scroll_factor` for mice): ×1.00 keeps that default, and the value Hyprland gets is default × the shown multiplier (range ×0.25–×4.00, logarithmic so ×1.00 sits in the center). The number rolls as you drag, and you can click it to type an exact multiplier (Enter applies, Escape cancels). Dragging close to the default (within about 3% of the track) snaps to exactly ×1.00; typing a value does not snap.
+Each slider is a multiplier in × notation, with ×1.00 marked as the default (at the center of the scale) and Slower / Faster labels at the ends. Pointer speed maps Hyprland's sensitivity (−1 to 1) onto ×0.00–×2.00, so ×1.00 is the default. Scroll speed is relative to your system default (`input:touchpad:scroll_factor` for trackpads, `input:scroll_factor` for mice): ×1.00 keeps that default, and the value Hyprland gets is default × the shown multiplier (range ×0.25–×4.00, logarithmic so ×1.00 sits in the center). The number rolls as you drag, and you can click it to type an exact multiplier (Enter applies, Escape cancels). With **Snap** off, dragging close to the default (within about 3% of the track) snaps to exactly ×1.00. With **Snap** on, dragging and scrolling use 0.25 increments. Typing a value never snaps.
 
 It also shows what the hardware has: vertical and side (horizontal) wheels, hi-res wheels, button count, back/forward buttons, finger count and whether a trackpad is a clickpad.
 
@@ -103,8 +114,8 @@ It also shows what the hardware has: vertical and side (horizontal) wheels, hi-r
 - Won't set DPI. That stays with the mouse or its maker's software.
 - Doesn't remap buttons or wheels yet. That's planned for v2.0 (see [Roadmap](#roadmap)). Until then, use Hyprland binds, a remapper, or the mouse's onboard profiles.
 - Won't touch Omarchy's own files. It only adds one optional line to your `hyprland.lua` (with a backup) and keeps its settings in its own files (`~/.config/hypr/indrop.lua` and `indrop.devices`).
-- Won't run in the background. Nothing runs while the dropdown is closed.
-- Won't phone home. No telemetry. The only network use is the optional Solaar install, which goes through Omarchy's package installer and happens only if you say yes. Bug reports are opened in your browser for you to review, and never sent automatically (see [Reporting bugs](#reporting-bugs)).
+- The core plugin won't run in the background. Nothing runs while the dropdown is closed unless you enable an optional add-on that uses a background service.
+- Won't phone home. No telemetry. Network use is limited to add-ons you choose to install and optional companion apps, which go through the system package installer. Bug reports are opened in your browser for you to review, and never sent automatically (see [Reporting bugs](#reporting-bugs)).
 
 ## How it works
 
@@ -122,6 +133,8 @@ Command line:
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop reset <device-id> [key,key]
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop status
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop keyboard-pointers show|hide
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop snap-set <device-id>:<key> 0|1
+~/.config/omarchy/plugins/jmdco.indrop/bin/indrop addons list
 ~/.config/omarchy/plugins/jmdco.indrop/bin/indrop report [--url]             # versions, anonymized devices and settings, recent log
 ```
 
@@ -147,7 +160,7 @@ InDrop writes errors to `~/.local/state/indrop/indrop.log` (capped at about 256 
 
 ## Roadmap
 
-- **v1.0** ships after the public beta, once outside testers have tried it on more hardware and the bugs they find are fixed. [Testing reports](https://github.com/JMDCO/indrop/issues) help get it there sooner.
+- **v1.0** follows this release candidate, once outside testers have tried it on more hardware and the bugs they find are fixed. [Testing reports](https://github.com/JMDCO/indrop/issues) help get it there sooner.
 - **v2.0** is planned to add button and wheel remapping: binding extra buttons, a second wheel or other mouse functions to keys and actions, right from the panel. How it does that, and whether any part needs to run in the background, will be decided then, and [What it won't do](#what-it-wont-do) will be updated to match.
 - **Later idea:** optionally ask the system's local AI agent for a friendly name for odd devices. It would stay optional and work offline.
 
@@ -156,6 +169,8 @@ Plans can change, and nothing here has a date yet.
 ## Credits
 
 Built by [JMDCO](https://jmdco.design) with Hephaestus (Grok Bot).
+
+Adaptive Trackpad Tuning was originally contributed by [@nixfred](https://github.com/nixfred).
 
 ## License
 

@@ -2,6 +2,15 @@
 
 All notable changes to InDrop are documented here and on the [GitHub Releases](https://github.com/JMDCO/indrop/releases) page.
 
+## [v1.0-RC](https://github.com/JMDCO/indrop/releases/tag/v1.0-RC) — 2026-12-27
+
+- **Optional quarter-step snapping:** per-device, per-slider **Snap** checkboxes snap dragging and scrolling to 0.25 increments. Typed values remain exact, and slider marks show 0.25 steps to scale.
+- **Add-ons:** manage **InDrop Add-ons** and **Companion Apps** from the puzzle button in the header.
+- **Adaptive Trackpad Tuning:** the first InDrop add-on, originally contributed by @nixfred in #7. It offers suggest-only and optional automatic tuning.
+- **Companion apps:** install, open, and uninstall tools such as Solaar for Logitech devices, with recommendations for connected devices.
+- **Verified installer cache:** add-ons download on install and are checked with SHA-256. Cached archives allow quick reinstalls, and **Clear Installer Cache** removes them.
+- **Add-on authoring guide:** see [docs/ADDONS.md](https://github.com/JMDCO/indrop/blob/v1.0-RC/docs/ADDONS.md).
+
 ## [v0.1.32-beta](https://github.com/JMDCO/indrop/releases/tag/v0.1.32-beta) — 2026-12-17
 
 - **Grouped section boxes inside the dropdown:** organized each device's controls into subtle inset boxes (**Device header**, **Pointer**, **Scrolling**, and **Tapping & buttons**) that match every Omarchy theme and automatically hide when a device has no settings in that group.

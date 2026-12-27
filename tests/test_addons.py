@@ -7,7 +7,9 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -105,7 +107,25 @@ class TestAddonsSystem(unittest.TestCase):
                 self.assertIn("trackpad-autotune", avail_ids)
                 self.assertIn("solaar", avail_ids)
 
-                res = mod.cmd_addons_install("trackpad-autotune")
+                archive = os.path.join(td, "release.tar.gz")
+                subprocess.run(
+                    [sys.executable, os.path.join(REPO_ROOT, "scripts", "build-addon.py"),
+                     "addons/trackpad-autotune", archive],
+                    check=True, capture_output=True, text=True,
+                )
+                entry = next(a for a in mod.load_catalog() if a["id"] == "trackpad-autotune")
+                self.assertTrue(entry["archiveUrl"].startswith("https://"))
+                self.assertEqual(hashlib.sha256(Path(archive).read_bytes()).hexdigest(), entry["sha256"])
+
+                def fake_download(url, cache_path, expected_sha256=""):
+                    self.assertEqual(url, entry["archiveUrl"])
+                    mod._verify_sha256(archive, expected_sha256)
+                    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                    shutil.copyfile(archive, cache_path)
+
+                with mock.patch.object(mod, "_download_to_cache", side_effect=fake_download) as download:
+                    res = mod.cmd_addons_install("trackpad-autotune")
+                download.assert_called_once()
                 self.assertTrue(res["ok"])
                 inst_ids = [a["id"] for a in res["addons"]["installed"]]
                 avail_ids = [a["id"] for a in res["addons"]["available"]]

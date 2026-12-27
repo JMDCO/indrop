@@ -11,7 +11,9 @@
       "deviceKinds": [
         "touchpad"
       ],
-      "source": "addons/trackpad-autotune"
+      "source": "addons/trackpad-autotune",
+      "archiveUrl": "https://github.com/JMDCO/indrop/releases/download/v1.0-RC/trackpad-autotune-0.1.0.tar.gz",
+      "sha256": "51c67664104a2384a1e0b09a1216b80df8fac84fa3177cc7ace521e246735f30"
     },
     {
       "id": "solaar",

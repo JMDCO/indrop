@@ -29,6 +29,6 @@ jobs:
           title="${title/-beta/ beta}"
           flags=()
           case "$TAG" in
-            *beta*) flags+=(--prerelease) ;;
+            *beta*|*RC*|*rc*) flags+=(--prerelease) ;;
           esac
           gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" "${flags[@]}"
