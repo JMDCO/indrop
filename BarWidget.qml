@@ -1862,10 +1862,6 @@ BarWidget {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
-            Dim {
-              anchors.verticalCenter: parent.verticalCenter
-              text: strings.t(root.addonsView ? "addons.title" : "subtitle")
-            }
             Button {
               id: addonsButton
               iconText: "\u{F0431}"
