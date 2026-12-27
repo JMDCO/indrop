@@ -979,5 +979,25 @@ console.log('SNAP_JS_OK');
         self.assertIn("SNAP_JS_OK", r.stdout)
 
 
+class TestSliderEditDismissal(unittest.TestCase):
+    def test_editing_ends_on_outside_press_drag_and_wheel(self):
+        qml = read_text(QML_WIDGET)
+        overlay = qml.split("id: editDismissOverlay", 1)[1].split("id: column", 1)[0]
+        self.assertIn("PointHandler {", overlay)
+        self.assertIn("editor.containsEditorPoint(editDismissOverlay", overlay)
+        self.assertIn("editor.finishEdit(!onSlider)", overlay)
+        drag = qml.split("onDraggingChanged: {", 1)[1].split("onMoved:", 1)[0]
+        self.assertIn("if (dragging) root.finishEditing(false)", drag)
+        wheel = qml.split("id: wheelLayer", 1)[1]
+        self.assertIn("root.finishEditing(false)", wheel.split("var px =", 1)[0])
+        field = qml.split("id: editField", 1)[1].split("id: sliderBox", 1)[0]
+        self.assertIn("onAccepted: sr.commitTyped()", field)
+        self.assertIn("sr.cancelTyped()", field)
+        self.assertIn("if (sr.editing && editField.activeFocus) editField.selectAll()", field)
+        end = qml.split("function endEdit() {", 1)[1].split("function containsEditorPoint", 1)[0]
+        self.assertIn("editField.deselect()", end)
+        self.assertIn("editField.focus = false", end)
+
+
 if __name__ == "__main__":
     unittest.main()

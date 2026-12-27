@@ -42,6 +42,12 @@ BarWidget {
   property var snapQueue: []
   property bool dragging: false
   property int editingCount: 0
+  property var activeEditor: null
+  property var sliderRows: []
+
+  function finishEditing(allowCommit) {
+    if (root.activeEditor) root.activeEditor.finishEdit(allowCommit)
+  }
   readonly property bool editing: editingCount > 0
   property int skippedRefreshes: 0
   property var solaarQueue: []
@@ -534,7 +540,7 @@ BarWidget {
 
   onPopupOpenChanged: {
     if (popupOpen) { dragging = false; editingCount = 0; skippedRefreshes = 0; actionErrorActive = false; errorText = ""; refresh() }
-    else { addonsView = false; cancelResetConfirm() }
+    else { root.finishEditing(false); addonsView = false; cancelResetConfirm() }
   }
 
   // omarchy-shell jmdco.indrop toggle | open | close
@@ -1001,10 +1007,37 @@ BarWidget {
     // releases snap to the default mark. Wheel steps never snap.
     property bool pointerRelease: false
 
+    property string initialEditText: ""
+
     function endEdit() {
       if (!sr.editing) return
       sr.editing = false
       root.editingCount = Math.max(0, root.editingCount - 1)
+      if (root.activeEditor === sr) root.activeEditor = null
+      editField.selectOnRelease = false
+      editField.deselect()
+      if (editField.focus || editField.activeFocus) {
+        editField.focus = false
+        if (root.popupOpen && !root.activeEditor) panelFlick.forceActiveFocus()
+      }
+    }
+
+    function containsEditorPoint(item, x, y) {
+      var pos = item.mapToItem(editField, x, y)
+      return editField.visible && pos.x >= 0 && pos.y >= 0
+        && pos.x < editField.width && pos.y < editField.height
+    }
+
+    function containsSliderPoint(item, x, y) {
+      var pos = item.mapToItem(slider, x, y)
+      return sr.visible && slider.visible && pos.x >= 0 && pos.y >= 0
+        && pos.x < slider.width && pos.y < slider.height
+    }
+
+    function finishEdit(allowCommit) {
+      if (!sr.editing) return
+      if (allowCommit && editField.text !== sr.initialEditText) sr.commitTyped()
+      else sr.cancelTyped()
     }
 
     function commitTyped() {
@@ -1041,8 +1074,11 @@ BarWidget {
 
     function beginEdit() {
       if (!sr.editing) {
+        root.finishEditing(true)
         editField.text = formatValue(sr.displayNum)
+        sr.initialEditText = editField.text
         sr.editing = true
+        root.activeEditor = sr
         sr.editHadFocus = false
         root.editingCount = root.editingCount + 1
       }
@@ -1053,6 +1089,7 @@ BarWidget {
       displayNum = value
       animateDisplay = true
       syncFieldText()
+      root.sliderRows = root.sliderRows.concat([sr])
     }
     // Wheel / touchpad scroll updates the display immediately but applies once,
     // shortly after scrolling pauses.
@@ -1072,7 +1109,12 @@ BarWidget {
     Component.onDestruction: {
       if (slider.dragging) root.dragging = false
       sr.flushWheel()
-      endEdit()
+      if (sr.editing) {
+        sr.editing = false
+        root.editingCount = Math.max(0, root.editingCount - 1)
+      }
+      if (root.activeEditor === sr) root.activeEditor = null
+      root.sliderRows = root.sliderRows.filter(function(row) { return row !== sr })
     }
     onDeviceKeyChanged: {
       endEdit()
@@ -1219,7 +1261,9 @@ BarWidget {
           onReleased: function(event) {
             if (selectOnRelease) {
               selectOnRelease = false
-              Qt.callLater(editField.selectAll)
+              Qt.callLater(function() {
+                if (sr.editing && editField.activeFocus) editField.selectAll()
+              })
             }
           }
           ClampedToolTip { host: editField; tipText: editField.hovered && !sr.editing ? strings.t("value.editHint") : "" }
@@ -1242,6 +1286,7 @@ BarWidget {
         step: sr.logarithmic ? (sr.toSlider(sr.maximum) - sr.toSlider(sr.minimum)) / 100 : sr.step
         tickCount: sr.tickCount
         onDraggingChanged: {
+          if (dragging) root.finishEditing(false)
           root.dragging = dragging
           if (!dragging) {
             // PanelSlider clears dragging before it emits released.
@@ -1281,6 +1326,7 @@ BarWidget {
           onWheel: function(event) {
             event.accepted = true
             if (slider.dragging) return
+            root.finishEditing(false)
             var px = event.pixelDelta.y
             var ang = event.angleDelta.y
             var steps = 0
@@ -1755,6 +1801,30 @@ BarWidget {
       clip: true
       boundsBehavior: Flickable.StopAtBounds
       interactive: !root.dragging && !root.editing
+
+      // Passive observer: finish text editing on an outside press without
+      // taking the click away from buttons, checkboxes, tabs, or sliders.
+      Item {
+        id: editDismissOverlay
+        y: panelFlick.contentY
+        width: panelFlick.width
+        height: panelFlick.height
+        z: 1000
+        PointHandler {
+          id: editDismissHandler
+          acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+          onActiveChanged: {
+            if (!active || !root.activeEditor) return
+            var editor = root.activeEditor
+            var pos = point.position
+            if (editor.containsEditorPoint(editDismissOverlay, pos.x, pos.y)) return
+            var onSlider = root.sliderRows.some(function(row) {
+              return row.containsSliderPoint(editDismissOverlay, pos.x, pos.y)
+            })
+            editor.finishEdit(!onSlider)
+          }
+        }
+      }
 
       Column {
         id: column
