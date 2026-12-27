@@ -780,5 +780,204 @@ class TestAtomicWrite(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(private).st_mode), 0o600)
 
 
+class TestSliderSnapping(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mod = load_indrop()
+        self.mod.STATE_FILE = os.path.join(self.tmp.name, "state.json")
+
+    def cli(self, *args):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.mod.main(list(args))
+        return code, out.getvalue()
+
+    def listing(self):
+        m = self.mod
+        with mock.patch.object(m, "build_devices", return_value=([], True)), \
+             mock.patch.object(m, "update_links", side_effect=lambda d: d), \
+             mock.patch.object(m, "sync_links", side_effect=lambda d: d), \
+             mock.patch.object(m, "loader_installed", return_value=True), \
+             mock.patch.object(m, "with_values", side_effect=lambda d: d), \
+             mock.patch.object(m, "build_addons_payload", return_value={}), \
+             mock.patch.object(m.shutil, "which", return_value=None), \
+             mock.patch.object(m.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            return m.cmd_list()
+
+    def test_snap_preferences_persist_per_device_and_slider(self):
+        m = self.mod
+        self.assertEqual(self.listing()["snapSliders"], {})
+        m.save_state({"showKeyboardPointers": True, "links": {"a": ["b"]}})
+        pointer = "3/5ac/265:usb-0000:c8:00.4-1:sensitivity"
+        scroll = "3/5ac/265:usb-0000:c8:00.4-1:scroll_factor"
+        other = "other-device:sensitivity"
+
+        self.assertEqual(self.cli("snap-set", pointer, "1")[0], 0)
+        self.assertEqual(self.cli("snap-set", scroll, "1")[0], 0)
+        self.assertEqual(self.cli("snap-set", other, "1")[0], 0)
+        self.assertEqual(self.cli("snap-set", pointer, "0")[0], 0)
+
+        saved = json.loads(read_text(m.STATE_FILE))
+        self.assertEqual(saved["snapSliders"], {scroll: True, other: True})
+        self.assertTrue(saved["showKeyboardPointers"])
+        self.assertEqual(saved["links"], {"a": ["b"]})
+        self.assertEqual(self.listing()["snapSliders"], {scroll: True, other: True})
+
+        m.cmd_keyboard_pointers("hide")
+        self.assertEqual(self.listing()["snapSliders"], {scroll: True, other: True})
+
+    def test_snap_cli_rejects_invalid_input_and_ignores_bad_state(self):
+        m = self.mod
+        m.save_state({"snapSliders": {"d:sensitivity": True}})
+        before = read_text(m.STATE_FILE)
+        with mock.patch.object(m, "log"):
+            for args in [("d:sensitivity", "yes"), ("sensitivity", "1"),
+                         (":sensitivity", "1"), ("d:unknown", "1"),
+                         ("d\n:sensitivity", "1")]:
+                code, out = self.cli("snap-set", *args)
+                self.assertEqual(code, 1)
+                self.assertFalse(json.loads(out)["ok"])
+            self.assertEqual(self.cli("snap-set", "d:sensitivity")[0], 2)
+        self.assertEqual(read_text(m.STATE_FILE), before)
+        m.save_state({"snapSliders": ["bad"]})
+        self.assertEqual(self.listing()["snapSliders"], {})
+        m.save_state({"snapSliders": {"a:sensitivity": True, "b:sensitivity": False, "c:sensitivity": "yes"}})
+        self.assertEqual(self.listing()["snapSliders"], {"a:sensitivity": True})
+
+    def test_snap_qml_structure_and_translations(self):
+        qml = read_text(QML_WIDGET)
+        stack = []
+        pairs = {"}": "{", ")": "(", "]": "["}
+        for c in strip_js_comments_and_strings(qml):
+            if c in "{([":
+                stack.append(c)
+            elif c in pairs:
+                self.assertTrue(stack, "unexpected closing delimiter")
+                self.assertEqual(stack.pop(), pairs[c])
+        self.assertEqual(stack, [])
+        i18n = json.loads(read_text(I18N_EN))
+        self.assertEqual(i18n["slider.snap"], "Snap")
+        self.assertIn("0.25", i18n["slider.snapTooltip"])
+        for key in ("slider.snap", "slider.snapTooltip"):
+            self.assertIn('strings.t("' + key + '")', qml)
+        self.assertEqual(re.findall(r'snapKey: "([^"]+)"', qml), ["sensitivity", "scroll_factor"])
+        toggle = qml.split("id: snapToggle", 1)[1].split("id: valueBox", 1)[0]
+        self.assertIn("ClampedToolTip", toggle)
+        self.assertIn("host: snapMouse", toggle)
+        self.assertIn("shown = sr.quarterWheel(sr.displayNum, steps)", qml)
+
+    def test_quarter_snap_math_from_qml(self):
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if not js_exe:
+            self.skipTest("node/bun not installed on PATH")
+        qml = read_text(QML_WIDGET)
+
+        def extract(name, start=0):
+            match = re.search(r"function " + name + r"\([^\n]*\) \{", qml[start:])
+            self.assertIsNotNone(match, name)
+            begin = start + match.start()
+            pos = start + match.end()
+            depth = 1
+            while depth:
+                if qml[pos] == "{":
+                    depth += 1
+                elif qml[pos] == "}":
+                    depth -= 1
+                pos += 1
+            return qml[begin:pos]
+
+        slider_start = qml.index("component SliderRow: Column {")
+        names = ["toSlider", "fromSlider", "sliderFrac", "quarterSnap",
+                 "quarterWheel", "snapDrag", "snap", "parseValue", "commitTyped"]
+        slider_js = "\n".join(extract(n, slider_start) for n in names)
+        root_js = "\n".join(extract(n) for n in [
+            "scrollDefault", "sensitivityShown", "shownToSensitivity",
+            "scrollShown", "scrollMin", "scrollMax", "shownToScroll"])
+        harness = """
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+function eq(a, b, msg) { assert(Math.abs(a-b) < 1e-9, msg + ': got ' + a + ', expected ' + b); }
+var root = {};
+""" + root_js + """
+root.scrollDefault = scrollDefault;
+var Commons = {I18n:{decimal:'.', zeroDigit:'0'}};
+var editField = {text:""}; function endEdit() { sr.editing = false; }
+""" + slider_js + """
+var sr = {minimum:0, maximum:2, logarithmic:false, snapEnabled:false,
+          origin:1, originInRange:true, originFrac:0.5, snapZone:0.03, editing:false};
+""" + "\n".join("sr." + n + " = " + n + ";" for n in names) + """
+sr.endEdit = function() { sr.editing = false; };
+var applied = [];
+sr.released = function(v) { applied.push(v); };
+
+// Existing fine-grained behavior remains when snapping is off.
+eq(sr.snapDrag(1.37), 1.37, 'fine drag');
+eq(sr.snapDrag(1.02), 1, 'default drag attraction');
+
+sr.snapEnabled = true;
+[0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].forEach(function(v) {
+  [-0.10, 0, 0.10].forEach(function(delta) {
+    var input = Math.max(0, Math.min(2, v + delta));
+    eq(sr.snapDrag(sr.toSlider(input)), v, 'pointer drag');
+  });
+  var raw = shownToSensitivity(sr.quarterSnap(v));
+  eq(raw, v - 1, 'pointer backend mapping');
+  eq(sensitivityShown(raw), v, 'pointer round trip');
+});
+eq(sr.snapDrag(-2), 0, 'pointer minimum');
+eq(sr.snapDrag(3), 2, 'pointer maximum');
+eq(sr.quarterWheel(0.75, 1), 1, 'pointer wheel to default');
+eq(sr.quarterWheel(1, 1), 1.25, 'pointer wheel past default');
+eq(sr.quarterWheel(1, -1), 0.75, 'pointer wheel below default');
+eq(sr.quarterWheel(1.37, 1), 1.5, 'off-grid wheel up');
+eq(sr.quarterWheel(1.37, -1), 1.25, 'off-grid wheel down');
+eq(sr.quarterWheel(1.37, 3), 2, 'multiple wheel steps');
+eq(sr.quarterWheel(1.75, -3), 1, 'multiple wheel steps down');
+eq(sr.quarterWheel(0, -1), 0, 'wheel minimum');
+eq(sr.quarterWheel(2, 1), 2, 'wheel maximum');
+
+[1, 0.4, 2, 2.4, 0.1].forEach(function(def) {
+  var d = {defaults:{scroll_factor:def}, values:{}};
+  sr.logarithmic = true;
+  sr.minimum = scrollMin(d);
+  sr.maximum = scrollMax(d);
+  for (var i = 0; i <= 100; i++) {
+    var v = sr.minimum + (sr.maximum - sr.minimum) * i / 100;
+    var got = sr.snapDrag(sr.toSlider(v));
+    assert(got >= sr.minimum && got <= sr.maximum, 'scroll bounds');
+    assert(Math.abs(got * 4 - Math.round(got * 4)) < 1e-9 ||
+           got === sr.minimum || got === sr.maximum, 'scroll quarter step: ' + got);
+  }
+  [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].forEach(function(v) {
+    if (v < sr.minimum || v > sr.maximum) return;
+    var got = sr.snapDrag(sr.toSlider(v + 0.08));
+    if (v + 0.08 <= sr.maximum) eq(got, v, 'scroll drag ' + def);
+    d.values.scroll_factor = shownToScroll(v, d);
+    assert(Math.abs(scrollShown(d) - v) <= 0.001 / def, 'scroll round trip');
+  });
+  eq(sr.snapDrag(sr.toSlider(0.001)), sr.minimum, 'scroll minimum');
+  eq(sr.snapDrag(sr.toSlider(100)), sr.maximum, 'scroll maximum');
+  eq(sr.quarterWheel(0.75, 1), 1, 'scroll wheel to default');
+  eq(sr.quarterWheel(1, 1), 1.25, 'scroll wheel past default');
+  eq(sr.quarterWheel(1, -1), 0.75, 'scroll wheel below default');
+  eq(sr.quarterWheel(sr.maximum, 4), sr.maximum, 'scroll wheel maximum');
+  eq(sr.quarterWheel(sr.minimum, -4), sr.minimum, 'scroll wheel minimum');
+});
+
+// Typing keeps the exact value even while snapping is enabled.
+sr.logarithmic = false; sr.minimum = 0; sr.maximum = 2;
+sr.editing = true; editField.text = '1.37'; sr.commitTyped();
+eq(applied[applied.length - 1], 1.37, 'typed exact value');
+sr.snapEnabled = false;
+eq(sr.snapDrag(1.63), 1.63, 'disabling restores fine drag');
+console.log('SNAP_JS_OK');
+"""
+        r = subprocess.run([js_exe, "-e", harness], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("SNAP_JS_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

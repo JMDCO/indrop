@@ -8,6 +8,7 @@ Commands (all print one JSON object on stdout):
   indrop status                    Whether the Hyprland loader is installed
   indrop solaar-install            Open a terminal that installs Solaar (asks for the password there)
   indrop solaar-dismiss            Remember that the Solaar prompt was declined
+  indrop snap-set <device-id>:<key> 0|1  Remember quarter-step snapping for one device slider
   indrop keyboard-pointers show|hide  Show or hide keyboards' built-in mouse functions (hidden by default)
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
   indrop report                    Versions, anonymized device list and settings, recent log: JSON for a bug report
@@ -561,6 +562,35 @@ def cmd_keyboard_pointers(mode):
         state["showKeyboardPointers"] = mode == "show"
         save_state(state)
     return {"ok": True, "showKeyboardPointers": mode == "show"}
+
+
+def slider_snap_state(state=None):
+    if state is None:
+        state = load_state()
+    saved = state.get("snapSliders", {})
+    if not isinstance(saved, dict):
+        return {}
+    return {k: True for k, v in saved.items() if v is True}
+
+
+def cmd_snap_set(slider_key, mode):
+    if mode not in ("0", "1"):
+        raise ValueError("expected 0 or 1")
+    devid, sep, key = slider_key.rpartition(":")
+    if not sep or not devid or key not in ("sensitivity", "scroll_factor"):
+        raise ValueError("expected <device-id>:sensitivity or <device-id>:scroll_factor")
+    if any(ord(c) < 32 or ord(c) == 127 for c in slider_key):
+        raise ValueError("invalid slider key")
+    with file_lock(STATE_FILE):
+        state = load_state()
+        saved = slider_snap_state(state)
+        if mode == "1":
+            saved[slider_key] = True
+        else:
+            saved.pop(slider_key, None)
+        state["snapSliders"] = saved
+        save_state(state)
+    return {"ok": True, "snapSliders": saved}
 
 
 def cmd_solaar_dismiss():
@@ -1680,6 +1710,7 @@ def cmd_list():
             "solaar": bool(shutil.which("solaar")),
             "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed")),
             "showKeyboardPointers": bool(load_state().get("showKeyboardPointers")),
+            "snapSliders": slider_snap_state(),
             "addons": build_addons_payload()}
 
 
@@ -1901,6 +1932,8 @@ def main(argv):
             res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
         elif cmd == "solaar-install":
             res = cmd_solaar_install()
+        elif cmd == "snap-set" and len(args) == 2:
+            res = cmd_snap_set(*args)
         elif cmd == "keyboard-pointers" and len(args) == 1:
             res = cmd_keyboard_pointers(*args)
         elif cmd == "solaar-dismiss":

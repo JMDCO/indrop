@@ -58,6 +58,8 @@
   },
   "scale.slower": "Slower",
   "scale.faster": "Faster",
+  "slider.snap": "Snap",
+  "slider.snapTooltip": "Snap this slider to 0.25 increments (1.00, 1.25, 1.50...).",
   "value.editHint": "Click to type an exact value",
   "setting.scroll_factor.hint": "×1.00 is your system default. Chromium and Electron apps may show less of a change than native apps.",
   "kind.keyboardPointer": "Keyboard mouse function",

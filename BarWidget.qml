@@ -37,6 +37,9 @@ BarWidget {
   property string errorText: ""
   property bool actionErrorActive: false
   property bool showKeyboardPointers: false
+  property var snapSliders: ({})
+  property int snapRevision: 0
+  property var snapQueue: []
   property bool dragging: false
   property int editingCount: 0
   readonly property bool editing: editingCount > 0
@@ -118,7 +121,10 @@ BarWidget {
   function close() { popupOpen = false }
 
   function refresh() {
-    if (!listProc.running) listProc.running = true
+    if (!listProc.running) {
+      listProc.snapRevisionAtStart = root.snapRevision
+      listProc.running = true
+    }
   }
 
   function localSet(devId, key, value) {
@@ -308,6 +314,7 @@ BarWidget {
 
   Process {
     id: listProc
+    property int snapRevisionAtStart: 0
     command: [root.backend, "list"]
     stdout: StdioCollector {
       waitForEnd: true
@@ -331,6 +338,13 @@ BarWidget {
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
           root.showKeyboardPointers = !!r.showKeyboardPointers
+          // Keep an optimistic toggle if this list was read before it was saved.
+          if (!snapProc.running && root.snapQueue.length === 0) {
+            if (listProc.snapRevisionAtStart === root.snapRevision)
+              root.snapSliders = r.snapSliders || ({})
+            else
+              Qt.callLater(root.refresh)
+          }
           root.applyAddonsPayload(r.addons)
           root.loaded = true
         } catch (e) {
@@ -467,6 +481,38 @@ BarWidget {
     showKeyboardPointers = show
     solaarQueue = solaarQueue.concat([[backend, "keyboard-pointers", show ? "show" : "hide"]])
     pumpSolaar()
+  }
+
+  function setSliderSnap(devId, key, on) {
+    if (!devId || !key) return
+    var k = devId + ":" + key
+    var next = Object.assign({}, root.snapSliders)
+    if (on) next[k] = true
+    else delete next[k]
+    root.snapSliders = next
+    root.snapRevision++
+    var q = root.snapQueue.filter(function(job) { return job.key !== k })
+    q.push({ key: k, on: !!on })
+    root.snapQueue = q
+    pumpSnap()
+  }
+
+  function pumpSnap() {
+    if (snapProc.running || root.snapQueue.length === 0) return
+    var job = root.snapQueue[0]
+    root.snapQueue = root.snapQueue.slice(1)
+    snapProc.command = [root.backend, "snap-set", job.key, job.on ? "1" : "0"]
+    snapProc.running = true
+  }
+
+  Process {
+    id: snapProc
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.onBackendError(text) }
+    onExited: {
+      root.snapRevision++
+      if (root.snapQueue.length > 0) Qt.callLater(root.pumpSnap)
+      else Qt.callLater(root.refresh)
+    }
   }
 
   Process {
@@ -820,6 +866,9 @@ BarWidget {
     id: sr
     property string label: ""
     property string deviceKey: ""
+    property string snapKey: ""
+    readonly property bool snapEnabled: sr.snapKey !== "" && sr.deviceKey !== ""
+      && root.snapSliders[sr.deviceKey + ":" + sr.snapKey] === true
     property real value: 0
     property real minimum: 0
     property real maximum: 1
@@ -879,9 +928,40 @@ BarWidget {
       return (v - lo) / Math.max(0.0001, hi - lo)
     }
 
+    // Quarter steps always refer to the displayed multiplier, including on
+    // the logarithmic scroll slider. Typed values never use these helpers.
+    function quarterSnap(v) {
+      var n = Math.round(Number(v) * 4) / 4
+      return Math.max(sr.minimum, Math.min(sr.maximum, n))
+    }
+
+    function quarterWheel(v, steps) {
+      var current = Number(v)
+      var q = current * 4
+      var nearest = Math.round(q)
+      var aligned = Math.abs(q - nearest) < 0.000001
+      var n = current
+      if (steps > 0) {
+        var up = aligned ? nearest + 1 : Math.floor(q) + 1
+        n = (up + steps - 1) / 4
+      } else if (steps < 0) {
+        var down = aligned ? nearest - 1 : Math.ceil(q) - 1
+        n = (down + steps + 1) / 4
+      }
+      return Math.max(sr.minimum, Math.min(sr.maximum, n))
+    }
+
+    function toggleSnap() {
+      if (sr.editing) sr.commitTyped()
+      sr.flushWheel()
+      wheelLayer.accum = 0
+      root.setSliderSnap(sr.deviceKey, sr.snapKey, !sr.snapEnabled)
+    }
+
     // Snap a dragged slider position to the default when it is close in
     // track space. Typed values must not go through this.
     function snapDrag(sliderValue) {
+      if (sr.snapEnabled) return sr.quarterSnap(sr.fromSlider(sliderValue))
       if (sr.originInRange && Math.abs(sr.sliderFrac(sliderValue) - sr.originFrac) <= sr.snapZone)
         return sr.snap(sr.origin)
       return sr.snap(sr.fromSlider(sliderValue))
@@ -1012,7 +1092,7 @@ BarWidget {
 
     Item {
       width: parent.width
-      implicitHeight: Math.max(srLabel.implicitHeight, valueBox.implicitHeight)
+      implicitHeight: Math.max(srLabel.implicitHeight, valueBox.implicitHeight, snapToggle.visible ? snapToggle.implicitHeight : 0)
       Label {
         id: srLabel
         text: sr.label
@@ -1020,8 +1100,60 @@ BarWidget {
         font.pixelSize: sr.big ? Style.font.subtitle : Style.font.body
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
+        anchors.right: snapToggle.visible ? snapToggle.left : valueBox.left
+        anchors.rightMargin: Style.space(8)
+      }
+      Item {
+        id: snapToggle
+        visible: sr.snapKey !== "" && sr.deviceKey !== ""
         anchors.right: valueBox.left
         anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        implicitWidth: snapBox.width + Style.space(4) + snapText.implicitWidth
+        implicitHeight: Math.max(Style.space(20), snapText.implicitHeight)
+
+        BorderSurface {
+          id: snapBox
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          width: Style.space(14)
+          height: Style.space(14)
+          radius: Math.min(Style.cornerRadius, 4)
+          color: sr.snapEnabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
+          borderSpec: sr.snapEnabled
+            ? Border.flat(Commons.Color.accent, 1)
+            : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
+          Text {
+            anchors.centerIn: parent
+            visible: sr.snapEnabled
+            text: "󰄬"
+            color: Commons.Color.background
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+        Label {
+          id: snapText
+          anchors.left: snapBox.right
+          anchors.leftMargin: Style.space(4)
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t("slider.snap")
+          font.pixelSize: Style.font.caption
+          color: sr.snapEnabled ? Commons.Color.accent : Commons.Color.popups.text
+        }
+        MouseArea {
+          id: snapMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          acceptedButtons: Qt.LeftButton
+          onClicked: sr.toggleSnap()
+          ClampedToolTip {
+            host: snapMouse
+            tipText: strings.t("slider.snapTooltip")
+          }
+        }
       }
       Item {
         id: valueBox
@@ -1167,9 +1299,14 @@ BarWidget {
               if (steps === 0) { sr.flushWheel(); return }
             }
             if (steps === 0) return
-            var base = sr.toSlider(sr.displayNum)
-            var next = Math.max(slider.minimum, Math.min(slider.maximum, base + steps * slider.step))
-            var shown = sr.snap(sr.fromSlider(next))
+            var shown
+            if (sr.snapEnabled) {
+              shown = sr.quarterWheel(sr.displayNum, steps)
+            } else {
+              var base = sr.toSlider(sr.displayNum)
+              var next = Math.max(slider.minimum, Math.min(slider.maximum, base + steps * slider.step))
+              shown = sr.snap(sr.fromSlider(next))
+            }
             sr.animateDisplay = false
             sr.displayNum = shown
             slider.liveValue = sr.toSlider(shown)
@@ -1374,6 +1511,7 @@ BarWidget {
       SliderRow {
         big: true
         deviceKey: card.dev.id || ""
+        snapKey: "sensitivity"
         origin: 1
         label: strings.t("setting.sensitivity")
         value: root.sensitivityShown(card.v.sensitivity)
@@ -1410,6 +1548,7 @@ BarWidget {
       SliderRow {
         visible: card.has("scroll_factor")
         deviceKey: card.dev.id || ""
+        snapKey: "scroll_factor"
         logarithmic: true
         origin: 1
         minimum: root.scrollMin(card.dev)
