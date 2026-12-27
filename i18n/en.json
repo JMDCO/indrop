@@ -89,6 +89,8 @@
   "addons.backTooltip": "Back to pointer settings",
   "addons.back": "Back to devices",
   "addons.installed": "Installed",
+  "addons.nativeGroup": "InDrop Add-ons",
+  "addons.companionGroup": "Companion Apps",
   "addons.installedEmpty": "No add-ons installed yet.",
   "addons.available": "Available",
   "addons.availableEmpty": "All available add-ons are installed.",

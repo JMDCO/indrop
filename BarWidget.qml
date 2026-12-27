@@ -1503,6 +1503,52 @@ BarWidget {
     }
   }
 
+  component AddonGroups: Column {
+    id: groups
+    property var items: []
+    property Component itemDelegate
+    readonly property var nativeItems: (groups.items || []).filter(function(a) { return !(a && a.type === "companion") })
+    readonly property var companionItems: (groups.items || []).filter(function(a) { return !!(a && a.type === "companion") })
+    width: parent ? parent.width : 0
+    spacing: Style.space(8)
+    visible: groups.nativeItems.length > 0 || groups.companionItems.length > 0
+
+    Column {
+      width: parent.width
+      spacing: Style.space(8)
+      visible: groups.nativeItems.length > 0
+      Dim {
+        width: parent.width
+        text: strings.t("addons.nativeGroup")
+        opacity: 0.8
+      }
+      Repeater {
+        model: groups.nativeItems
+        delegate: groups.itemDelegate
+      }
+    }
+
+    PanelSeparator {
+      width: parent.width
+      visible: groups.nativeItems.length > 0 && groups.companionItems.length > 0
+    }
+
+    Column {
+      width: parent.width
+      spacing: Style.space(8)
+      visible: groups.companionItems.length > 0
+      Dim {
+        width: parent.width
+        text: strings.t("addons.companionGroup")
+        opacity: 0.8
+      }
+      Repeater {
+        model: groups.companionItems
+        delegate: groups.itemDelegate
+      }
+    }
+  }
+
   component DeviceCard: Column {
     id: card
     required property var modelData
@@ -1915,100 +1961,102 @@ BarWidget {
               visible: root.addonsInstalled.length === 0
               text: strings.t("addons.installedEmpty")
             }
-            Repeater {
-              model: root.addonsInstalled
-              delegate: Column {
-                required property var modelData
-                readonly property bool isCompanion: modelData && modelData.type === "companion"
-                width: parent ? parent.width : 0
-                spacing: Style.space(4)
-
-                Item {
-                  width: parent.width
-                  implicitHeight: Math.max(isCompanion ? 0 : checkBox.implicitHeight, instMeta.implicitHeight, instActions.implicitHeight)
+            AddonGroups {
+              items: root.addonsInstalled
+              itemDelegate: Component {
+                Column {
+                  required property var modelData
+                  readonly property bool isCompanion: modelData && modelData.type === "companion"
+                  width: parent ? parent.width : 0
+                  spacing: Style.space(4)
 
                   Item {
-                    id: checkBox
-                    visible: !isCompanion
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    implicitWidth: Style.space(22)
-                    implicitHeight: Style.space(22)
-                    BorderSurface {
-                      anchors.centerIn: parent
-                      width: Style.space(18)
-                      height: Style.space(18)
-                      radius: Math.min(Style.cornerRadius, 4)
-                      color: modelData.enabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
-                      borderSpec: modelData.enabled
-                        ? Border.flat(Commons.Color.accent, 1)
-                        : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
-                      Text {
+                    width: parent.width
+                    implicitHeight: Math.max(isCompanion ? 0 : checkBox.implicitHeight, instMeta.implicitHeight, instActions.implicitHeight)
+
+                    Item {
+                      id: checkBox
+                      visible: !isCompanion
+                      anchors.left: parent.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      implicitWidth: Style.space(22)
+                      implicitHeight: Style.space(22)
+                      BorderSurface {
                         anchors.centerIn: parent
-                        visible: !!modelData.enabled
-                        text: "󰄬"
-                        color: Commons.Color.background
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
+                        width: Style.space(18)
+                        height: Style.space(18)
+                        radius: Math.min(Style.cornerRadius, 4)
+                        color: modelData.enabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
+                        borderSpec: modelData.enabled
+                          ? Border.flat(Commons.Color.accent, 1)
+                          : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
+                        Text {
+                          anchors.centerIn: parent
+                          visible: !!modelData.enabled
+                          text: "󰄬"
+                          color: Commons.Color.background
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id])
                       }
                     }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id])
-                    }
-                  }
 
-                  Column {
-                    id: instMeta
-                    anchors.left: isCompanion ? parent.left : checkBox.right
-                    anchors.leftMargin: isCompanion ? 0 : Style.space(8)
-                    anchors.right: instActions.left
-                    anchors.rightMargin: Style.space(8)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(1)
-                    Label {
-                      width: parent.width
-                      text: modelData.name || modelData.id
-                      font.bold: true
-                      elide: Text.ElideRight
+                    Column {
+                      id: instMeta
+                      anchors.left: isCompanion ? parent.left : checkBox.right
+                      anchors.leftMargin: isCompanion ? 0 : Style.space(8)
+                      anchors.right: instActions.left
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(1)
+                      Label {
+                        width: parent.width
+                        text: modelData.name || modelData.id
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+                      Dim {
+                        width: parent.width
+                        visible: !!(modelData.version || modelData.author)
+                        text: modelData.version
+                          ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
+                          : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
+                      }
                     }
-                    Dim {
-                      width: parent.width
-                      visible: !!(modelData.version || modelData.author)
-                      text: modelData.version
-                        ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
-                        : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
-                    }
-                  }
 
-                  Row {
-                    id: instActions
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(6)
-                    Button {
-                      visible: isCompanion
-                      text: strings.t("addons.open")
-                      bordered: true
-                      fontSize: Style.font.caption
-                      onClicked: root.runAddonCli(["open", modelData.id])
+                    Row {
+                      id: instActions
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(6)
+                      Button {
+                        visible: isCompanion
+                        text: strings.t("addons.open")
+                        bordered: true
+                        fontSize: Style.font.caption
+                        onClicked: root.runAddonCli(["open", modelData.id])
+                      }
+                      Button {
+                        text: strings.t("addons.uninstall")
+                        foreground: Commons.Color.urgent
+                        bordered: true
+                        fontSize: Style.font.caption
+                        onClicked: root.runAddonCli(["uninstall", modelData.id])
+                      }
                     }
-                    Button {
-                      text: strings.t("addons.uninstall")
-                      foreground: Commons.Color.urgent
-                      bordered: true
-                      fontSize: Style.font.caption
-                      onClicked: root.runAddonCli(["uninstall", modelData.id])
-                    }
-                  }
                 }
 
                 Dim {
                   width: parent.width
                   visible: !!modelData.description
                   text: modelData.description || ""
+                }
                 }
               }
             }
@@ -2025,35 +2073,36 @@ BarWidget {
               visible: root.addonsAvailable.length === 0
               text: strings.t("addons.availableEmpty")
             }
-            Repeater {
-              model: root.addonsAvailable
-              delegate: Column {
-                required property var modelData
-                width: parent ? parent.width : 0
-                spacing: Style.space(6)
-
+            AddonGroups {
+              items: root.addonsAvailable
+              itemDelegate: Component {
                 Column {
-                  width: parent.width
-                  spacing: Style.space(1)
-                  Label {
+                  required property var modelData
+                  width: parent ? parent.width : 0
+                  spacing: Style.space(6)
+
+                  Column {
                     width: parent.width
-                    text: modelData.name || modelData.id
-                    font.bold: true
-                  }
-                  Dim {
-                    width: parent.width
-                    visible: !!(modelData.version || modelData.author)
-                    text: modelData.version
-                      ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
-                      : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
-                  }
-                  Dim {
-                    width: parent.width
-                    visible: !!modelData.recommended
-                    color: Commons.Color.accent
-                    font.bold: true
-                    text: strings.t("addons.recommended")
-                  }
+                    spacing: Style.space(1)
+                    Label {
+                      width: parent.width
+                      text: modelData.name || modelData.id
+                      font.bold: true
+                    }
+                    Dim {
+                      width: parent.width
+                      visible: !!(modelData.version || modelData.author)
+                      text: modelData.version
+                        ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
+                        : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
+                    }
+                    Dim {
+                      width: parent.width
+                      visible: !!modelData.recommended
+                      color: Commons.Color.accent
+                      font.bold: true
+                      text: strings.t("addons.recommended")
+                    }
                 }
 
                 Dim {
@@ -2076,6 +2125,7 @@ BarWidget {
                     fontSize: Style.font.caption
                     onClicked: root.runAddonCli(["install", modelData.id])
                   }
+                }
                 }
               }
             }
