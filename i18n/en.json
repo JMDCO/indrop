@@ -7,6 +7,8 @@
   "error.backend": "InDrop's helper returned something unexpected.",
   "persist.missing": "Changes apply now but reset when Hyprland reloads. Enable saving to keep them (adds one line to hypr/hyprland.lua, backed up first).",
   "persist.enable": "Enable saving",
+  "persist.outdated": "InDrop updated its Hyprland loader. Update saving to pick up the latest fixes (your current file is backed up first).",
+  "persist.update": "Update loader",
   "kind.touchpad": "Trackpad",
   "kind.trackpoint": "Trackpoint",
   "kind.trackball": "Trackball",
