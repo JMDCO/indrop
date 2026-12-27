@@ -2,11 +2,14 @@
 """Tests for InDrop's optional Add-on system and trackpad-autotune add-on."""
 import importlib.machinery
 import importlib.util
+import hashlib
+import io
 import json
 import os
 import re
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -92,31 +95,34 @@ class TestAddonsSystem(unittest.TestCase):
                 "XDG_DATA_HOME": os.path.join(td, "data"),
                 "XDG_CONFIG_HOME": os.path.join(td, "config"),
                 "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
             }
             mod = load_indrop(env)
-            payload = mod.build_addons_payload()
-            self.assertEqual(payload["installed"], [])
-            avail_ids = [a["id"] for a in payload["available"]]
-            self.assertIn("trackpad-autotune", avail_ids)
+            with mock.patch.object(mod.shutil, "which", return_value=None):
+                payload = mod.build_addons_payload()
+                self.assertEqual(payload["installed"], [])
+                avail_ids = [a["id"] for a in payload["available"]]
+                self.assertIn("trackpad-autotune", avail_ids)
+                self.assertIn("solaar", avail_ids)
 
-            res = mod.cmd_addons_install("trackpad-autotune")
-            self.assertTrue(res["ok"])
-            inst_ids = [a["id"] for a in res["addons"]["installed"]]
-            avail_ids = [a["id"] for a in res["addons"]["available"]]
-            self.assertEqual(inst_ids, ["trackpad-autotune"])
-            self.assertNotIn("trackpad-autotune", avail_ids)
-            inst = res["addons"]["installed"][0]
-            self.assertFalse(inst["enabled"])
-            self.assertTrue(os.path.isfile(inst["cardQmlPath"]))
-            self.assertTrue(os.path.isfile(inst["backendPath"]))
-            mode = stat.S_IMODE(os.stat(inst["backendPath"]).st_mode)
-            self.assertTrue(mode & stat.S_IXUSR)
+                res = mod.cmd_addons_install("trackpad-autotune")
+                self.assertTrue(res["ok"])
+                inst_ids = [a["id"] for a in res["addons"]["installed"]]
+                avail_ids = [a["id"] for a in res["addons"]["available"]]
+                self.assertEqual(inst_ids, ["trackpad-autotune"])
+                self.assertNotIn("trackpad-autotune", avail_ids)
+                inst = res["addons"]["installed"][0]
+                self.assertFalse(inst["enabled"])
+                self.assertTrue(os.path.isfile(inst["cardQmlPath"]))
+                self.assertTrue(os.path.isfile(inst["backendPath"]))
+                mode = stat.S_IMODE(os.stat(inst["backendPath"]).st_mode)
+                self.assertTrue(mode & stat.S_IXUSR)
 
-            with mock.patch.object(mod, "_run_addon_backend", return_value={"ok": True}):
-                res_un = mod.cmd_addons_uninstall("trackpad-autotune")
-            self.assertTrue(res_un["ok"])
-            self.assertEqual(res_un["addons"]["installed"], [])
-            self.assertIn("trackpad-autotune", [a["id"] for a in res_un["addons"]["available"]])
+                with mock.patch.object(mod, "_run_addon_backend", return_value={"ok": True}):
+                    res_un = mod.cmd_addons_uninstall("trackpad-autotune")
+                self.assertTrue(res_un["ok"])
+                self.assertEqual(res_un["addons"]["installed"], [])
+                self.assertIn("trackpad-autotune", [a["id"] for a in res_un["addons"]["available"]])
 
     def test_full_lifecycle_and_zero_subprocess_cached_status(self):
         with tempfile.TemporaryDirectory() as td:
@@ -126,6 +132,7 @@ class TestAddonsSystem(unittest.TestCase):
                 "XDG_DATA_HOME": os.path.join(td, "data"),
                 "XDG_CONFIG_HOME": os.path.join(td, "config"),
                 "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
             }
             mod = load_indrop(env)
             mod.PLUGIN_DIR = fake_plugin
@@ -178,6 +185,7 @@ class TestAddonsSystem(unittest.TestCase):
                 "XDG_DATA_HOME": os.path.join(td, "data"),
                 "XDG_CONFIG_HOME": os.path.join(td, "config"),
                 "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
             }
             mod = load_indrop(env)
             for bad in ("", "..", "../etc", "a/b", "Trackpad", "-leading", ".hidden", "a" * 65, "bad id"):
@@ -228,12 +236,13 @@ class TestAddonsSystem(unittest.TestCase):
                 XDG_DATA_HOME=os.path.join(td, "data"),
                 XDG_CONFIG_HOME=os.path.join(td, "config"),
                 XDG_STATE_HOME=os.path.join(td, "state"),
+                XDG_CACHE_HOME=os.path.join(td, "cache"),
             )
             p = subprocess.run([INDROP_BIN, "addons", "list"], env=env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0)
             data = json.loads(p.stdout)
             self.assertTrue(data["ok"])
-            self.assertEqual(data["addons"]["installed"], [])
+            self.assertEqual([a for a in data["addons"]["installed"] if a.get("type") == "addon"], [])
             self.assertIn("trackpad-autotune", [a["id"] for a in data["addons"]["available"]])
 
             p_bad = subprocess.run([INDROP_BIN, "addons", "install", "../evil"], env=env, capture_output=True, text=True)
@@ -241,6 +250,132 @@ class TestAddonsSystem(unittest.TestCase):
             err = json.loads(p_bad.stdout)
             self.assertFalse(err["ok"])
 
+
+    def test_tarball_cache_survives_uninstall_reinstalls_and_clears(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_plugin = os.path.join(td, "plugin")
+            self._make_mock_addon(fake_plugin, "demo-addon")
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+            mod.PLUGIN_DIR = fake_plugin
+            mod.ADDONS_CATALOG = os.path.join(fake_plugin, "addons", "catalog.json")
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                # 1. Install packs into cache
+                r1 = mod.cmd_addons_install("demo-addon")
+                self.assertTrue(r1["ok"])
+                self.assertFalse(r1["fromCache"])
+                self.assertEqual(r1["addons"]["cache"]["count"], 1)
+                self.assertGreater(r1["addons"]["cache"]["bytes"], 0)
+                cache_tar = os.path.join(env["XDG_CACHE_HOME"], "indrop", "addons", "demo-addon-1.0.0.tar.gz")
+                self.assertTrue(os.path.isfile(cache_tar))
+
+                # 2. Uninstall removes installed dir but keeps cached tarball
+                r_un = mod.cmd_addons_uninstall("demo-addon")
+                self.assertTrue(r_un["ok"])
+                self.assertTrue(os.path.isfile(cache_tar))
+                self.assertEqual(r_un["addons"]["cache"]["count"], 1)
+
+                # 3. Reinstall works straight from cache even if local source is gone
+                import shutil as _shutil
+                _shutil.rmtree(os.path.join(fake_plugin, "addons", "demo-addon"))
+                r2 = mod.cmd_addons_install("demo-addon")
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2["fromCache"])
+                self.assertEqual([a["id"] for a in r2["addons"]["installed"]], ["demo-addon"])
+
+                # 4. clear-cache empties cache
+                r_clr = mod.cmd_addons_clear_cache()
+                self.assertTrue(r_clr["ok"])
+                self.assertEqual(r_clr["removed"], 1)
+                self.assertEqual(r_clr["addons"]["cache"], {"count": 0, "bytes": 0})
+                self.assertFalse(os.path.exists(cache_tar))
+
+    def test_sha256_verification_and_tar_traversal_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+
+            # SHA-256 match vs mismatch
+            sample = Path(td) / "sample.tar.gz"
+            sample.write_bytes(b"hello-indrop-archive")
+            good_hash = hashlib.sha256(b"hello-indrop-archive").hexdigest()
+            bad_hash = "0" * 64
+            mod._verify_sha256(str(sample), good_hash)
+            with self.assertRaises(ValueError):
+                mod._verify_sha256(str(sample), bad_hash)
+
+            # Tar with ../evil member rejected
+            evil_tar = Path(td) / "evil-traversal.tar.gz"
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                info = tarfile.TarInfo("../evil.txt")
+                data = b"pwn"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                mod._safe_extract_tarball(str(evil_tar), os.path.join(td, "out1"))
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.txt")))
+
+            # Tar with external symlink rejected
+            sym_tar = Path(td) / "evil-symlink.tar.gz"
+            with tarfile.open(sym_tar, "w:gz") as tf:
+                info = tarfile.TarInfo("escape")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "../../etc/passwd"
+                tf.addfile(info)
+            with self.assertRaises(ValueError):
+                mod._safe_extract_tarball(str(sym_tar), os.path.join(td, "out2"))
+            self.assertFalse(os.path.exists(os.path.join(td, "out2", "escape")))
+
+    def test_companion_app_detection_and_vendor_recommended(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+
+            # Uninstalled solaar + Logitech device (vendor "46d" without leading zero) -> recommended & first in available
+            fake_devs = [{"id": "3/46d/c548:usb", "vendor": "046D", "logitech": True}]
+            with mock.patch.object(mod.shutil, "which", return_value=None):
+                payload = mod.build_addons_payload(devices=fake_devs)
+            self.assertEqual(payload["installed"], [])
+            self.assertEqual(payload["available"][0]["id"], "solaar")
+            self.assertEqual(payload["available"][0]["type"], "companion")
+            self.assertTrue(payload["available"][0]["recommended"])
+
+            # Also verify short vendor id "46d" matches "046d"
+            fake_devs_short = [{"id": "3/46d/c548:usb", "vendor": "46d", "logitech": False}]
+            with mock.patch.object(mod.shutil, "which", return_value=None):
+                payload_short = mod.build_addons_payload(devices=fake_devs_short)
+            self.assertTrue(payload_short["available"][0]["recommended"])
+
+            # Installed solaar -> appears in installed with type == "companion"
+            with mock.patch.object(mod.shutil, "which", side_effect=lambda x: "/usr/bin/solaar" if x == "solaar" else None):
+                payload_inst = mod.build_addons_payload(devices=fake_devs)
+            self.assertEqual([a["id"] for a in payload_inst["installed"]], ["solaar"])
+            self.assertEqual(payload_inst["installed"][0]["type"], "companion")
+            self.assertNotIn("solaar", [a["id"] for a in payload_inst["available"]])
+
+            # Open companion launches binary detached
+            with mock.patch.object(mod.shutil, "which", side_effect=lambda x: "/usr/bin/solaar" if x == "solaar" else None), \
+                 mock.patch.object(mod.subprocess, "Popen") as popen:
+                r_open = mod.cmd_addons_open("solaar")
+            self.assertTrue(r_open["ok"])
+            self.assertTrue(r_open["launched"])
+            self.assertEqual(popen.call_args[0][0], ["/usr/bin/solaar"])
 
 if __name__ == "__main__":
     unittest.main()

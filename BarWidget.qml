@@ -25,6 +25,7 @@ BarWidget {
   property var devices: []
   property var addonsInstalled: []
   property var addonsAvailable: []
+  property var addonsCache: ({ count: 0, bytes: 0 })
   property var addonSlots: []
   property bool addonsView: false
   property var addonQueue: []
@@ -360,9 +361,10 @@ BarWidget {
     var avail = (ad && ad.available) || []
     root.addonsInstalled = inst
     root.addonsAvailable = avail
+    root.addonsCache = (ad && ad.cache) || ({ count: 0, bytes: 0 })
     var nextSlots = []
     for (var i = 0; i < inst.length; i++) {
-      if (inst[i].enabled && inst[i].cardQmlPath) {
+      if (inst[i].type !== "companion" && inst[i].enabled && inst[i].cardQmlPath) {
         nextSlots.push({
           id: inst[i].id,
           deviceKinds: inst[i].deviceKinds || [],
@@ -372,6 +374,12 @@ BarWidget {
     }
     if (JSON.stringify(nextSlots) !== JSON.stringify(root.addonSlots))
       root.addonSlots = nextSlots
+  }
+
+  function formatCacheBytes(b) {
+    var n = Number(b || 0)
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB"
+    return Math.max(1, Math.round(n / 1024)) + " KB"
   }
 
   function addonById(addonId) {
@@ -1663,31 +1671,6 @@ BarWidget {
           }
         }
 
-        // Optional Solaar: exact Logitech battery now, Logitech button options later.
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-          visible: !root.addonsView && root.loaded && root.logitech && !root.solaarInstalled && !root.solaarDismissed
-          Label { width: parent.width; text: strings.t("solaar.title"); font.bold: true }
-          Dim { width: parent.width; text: strings.t("solaar.why") }
-          Row {
-            spacing: Style.space(6)
-            Button {
-              id: solaarInstallButton
-              text: strings.t("solaar.install")
-              ClampedToolTip { host: solaarInstallButton; tipText: strings.t("solaar.tooltip") }
-              bordered: true
-              fontSize: Style.font.caption
-              onClicked: root.solaarAction("solaar-install")
-            }
-            Button {
-              text: strings.t("solaar.notNow")
-              fontSize: Style.font.caption
-              onClicked: root.solaarAction("solaar-dismiss")
-            }
-          }
-        }
-
         Dim {
           width: parent.width
           visible: root.errorText !== ""
@@ -1716,15 +1699,17 @@ BarWidget {
               model: root.addonsInstalled
               delegate: Column {
                 required property var modelData
+                readonly property bool isCompanion: modelData && modelData.type === "companion"
                 width: parent ? parent.width : 0
                 spacing: Style.space(4)
 
                 Item {
                   width: parent.width
-                  implicitHeight: Math.max(checkBox.implicitHeight, instMeta.implicitHeight, uninstallBtn.implicitHeight)
+                  implicitHeight: Math.max(isCompanion ? 0 : checkBox.implicitHeight, instMeta.implicitHeight, instActions.implicitHeight)
 
                   Item {
                     id: checkBox
+                    visible: !isCompanion
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
                     implicitWidth: Style.space(22)
@@ -1741,7 +1726,7 @@ BarWidget {
                       Text {
                         anchors.centerIn: parent
                         visible: !!modelData.enabled
-                        text: "\u{F012C}"
+                        text: "󰄬"
                         color: Commons.Color.background
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
@@ -1757,9 +1742,9 @@ BarWidget {
 
                   Column {
                     id: instMeta
-                    anchors.left: checkBox.right
-                    anchors.leftMargin: Style.space(8)
-                    anchors.right: uninstallBtn.left
+                    anchors.left: isCompanion ? parent.left : checkBox.right
+                    anchors.leftMargin: isCompanion ? 0 : Style.space(8)
+                    anchors.right: instActions.left
                     anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.space(1)
@@ -1772,19 +1757,31 @@ BarWidget {
                     Dim {
                       width: parent.width
                       visible: !!(modelData.version || modelData.author)
-                      text: strings.t("addons.byAuthor").arg(modelData.version || "0.1.0").arg(modelData.author || "unknown")
+                      text: modelData.version
+                        ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
+                        : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
                     }
                   }
 
-                  Button {
-                    id: uninstallBtn
+                  Row {
+                    id: instActions
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    text: strings.t("addons.uninstall")
-                    foreground: Commons.Color.urgent
-                    bordered: true
-                    fontSize: Style.font.caption
-                    onClicked: root.runAddonCli(["uninstall", modelData.id])
+                    spacing: Style.space(6)
+                    Button {
+                      visible: isCompanion
+                      text: strings.t("addons.open")
+                      bordered: true
+                      fontSize: Style.font.caption
+                      onClicked: root.runAddonCli(["open", modelData.id])
+                    }
+                    Button {
+                      text: strings.t("addons.uninstall")
+                      foreground: Commons.Color.urgent
+                      bordered: true
+                      fontSize: Style.font.caption
+                      onClicked: root.runAddonCli(["uninstall", modelData.id])
+                    }
                   }
                 }
 
@@ -1826,7 +1823,16 @@ BarWidget {
                   Dim {
                     width: parent.width
                     visible: !!(modelData.version || modelData.author)
-                    text: strings.t("addons.byAuthor").arg(modelData.version || "0.1.0").arg(modelData.author || "unknown")
+                    text: modelData.version
+                      ? strings.t("addons.byAuthor").arg(modelData.version).arg(modelData.author || "unknown")
+                      : strings.t("addons.byAuthorOnly").arg(modelData.author || "unknown")
+                  }
+                  Dim {
+                    width: parent.width
+                    visible: !!modelData.recommended
+                    color: Commons.Color.accent
+                    font.bold: true
+                    text: strings.t("addons.recommended")
                   }
                 }
 
@@ -1855,10 +1861,26 @@ BarWidget {
             }
           }
 
-          Button {
-            text: strings.t("addons.back")
-            fontSize: Style.font.caption
-            onClicked: root.addonsView = false
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(backAddonsBtn.implicitHeight, clearCacheBtn.visible ? clearCacheBtn.implicitHeight : 0)
+            Button {
+              id: backAddonsBtn
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("addons.back")
+              fontSize: Style.font.caption
+              onClicked: root.addonsView = false
+            }
+            Button {
+              id: clearCacheBtn
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              visible: !!(root.addonsCache && root.addonsCache.count > 0)
+              text: strings.t("addons.clearCache").arg(root.formatCacheBytes(root.addonsCache ? root.addonsCache.bytes : 0))
+              fontSize: Style.font.caption
+              onClicked: root.runAddonCli(["clear-cache"])
+            }
           }
         }
 
@@ -1909,15 +1931,6 @@ BarWidget {
           visible: root.currentDevice !== null
           modelData: root.currentDevice || ({})
           index: 0
-        }
-
-        Button {
-          id: solaarLaterButton
-          visible: root.loaded && root.logitech && !root.solaarInstalled && root.solaarDismissed
-          text: strings.t("solaar.later")
-          ClampedToolTip { host: solaarLaterButton; tipText: strings.t("solaar.tooltip") }
-          fontSize: Style.font.caption
-          onClicked: root.solaarAction("solaar-install")
         }
 
         Button {

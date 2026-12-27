@@ -95,5 +95,9 @@
   "addons.install": "Install",
   "addons.uninstall": "Uninstall",
   "addons.learnMore": "Learn More",
-  "addons.byAuthor": "v%1 · by %2"
+  "addons.byAuthor": "v%1 · by %2",
+  "addons.open": "Open",
+  "addons.recommended": "Recommended for your device",
+  "addons.clearCache": "Clean up cache (%1)",
+  "addons.byAuthorOnly": "by %1"
 }

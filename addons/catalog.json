@@ -2,6 +2,7 @@
   "addons": [
     {
       "id": "trackpad-autotune",
+      "type": "addon",
       "name": "Adaptive Trackpad Tuning",
       "version": "0.1.0",
       "author": "nixfred",
@@ -11,6 +12,20 @@
         "touchpad"
       ],
       "source": "addons/trackpad-autotune"
+    },
+    {
+      "id": "solaar",
+      "type": "companion",
+      "name": "Solaar",
+      "version": "",
+      "author": "Solaar Project",
+      "description": "Device manager for Logitech Unifying, Bolt, Lightspeed, and Nano receivers.",
+      "url": "https://pwr-solaar.github.io/Solaar/",
+      "binary": "solaar",
+      "package": "solaar",
+      "vendorIds": [
+        "046d"
+      ]
     }
   ]
 }

@@ -17,6 +17,8 @@ Commands (all print one JSON object on stdout):
   indrop addons uninstall <id>     Uninstall an installed add-on
   indrop addons enable|disable <id> Enable or disable an installed add-on
   indrop addons run <id> <args...> Run an installed add-on's backend command
+  indrop addons open <id>          Launch an installed companion app
+  indrop addons clear-cache        Remove cached add-on .tar.gz archives
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
 they are never interpolated into shell commands, and are escaped as Lua strings
@@ -37,7 +39,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import hashlib
+import shlex
+import tarfile
 import urllib.parse
+import urllib.request
 
 HOME = os.path.expanduser("~")
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
@@ -54,6 +60,9 @@ ADDONS_DIR = os.path.join(DATA_HOME, "indrop", "addons")
 ADDONS_CONFIG = os.path.join(CONFIG_HOME, "indrop", "addons.json")
 ADDONS_CATALOG = os.path.join(PLUGIN_DIR, "addons", "catalog.json")
 ADDON_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ADDON_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9@._+-]{0,63}$")
+ADDON_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOG_FILE = os.path.join(STATE_DIR, "indrop.log")
 LOG_MAX = 256 * 1024
@@ -61,6 +70,7 @@ ISSUE_URL = "https://github.com/JMDCO/indrop/issues/new"
 ISSUE_TEMPLATE = "bug_report.yml"
 URL_MAX = 6000
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "indrop")
+ADDONS_CACHE_DIR = os.path.join(CACHE_DIR, "addons")
 SOLAAR_CACHE = os.path.join(CACHE_DIR, "solaar.json")
 SOLAAR_LOCK = os.path.join(CACHE_DIR, "solaar.lock")
 SOLAAR_TTL = 60
@@ -1010,12 +1020,19 @@ def reload_hyprland(cmd_name):
     return errs.strip()
 
 
-# ---- Optional add-ons ----------------------------------------------------
+# ---- Optional add-ons & companion apps -----------------------------------
 
 def validate_addon_id(addon_id):
     if not isinstance(addon_id, str) or not ADDON_ID_RE.match(addon_id):
         raise ValueError(f"invalid add-on id: {addon_id!r}")
     return addon_id
+
+
+def _norm_vendor(vid):
+    if not isinstance(vid, str):
+        return ""
+    s = vid.strip().lower().lstrip("0")
+    return s or ("0" if vid.strip() else "")
 
 
 def safe_relpath(base_dir, rel_path):
@@ -1037,6 +1054,168 @@ def safe_relpath(base_dir, rel_path):
 def addon_install_dir(addon_id):
     validate_addon_id(addon_id)
     return safe_relpath(ADDONS_DIR, addon_id)
+
+
+def addon_cache_path(addon_id, version):
+    validate_addon_id(addon_id)
+    ver = str(version or "0.0.0").strip()
+    if not ADDON_VERSION_RE.match(ver):
+        raise ValueError(f"invalid add-on version: {ver!r}")
+    return safe_relpath(ADDONS_CACHE_DIR, f"{addon_id}-{ver}.tar.gz")
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_sha256(path, expected):
+    if not expected:
+        return
+    exp = str(expected).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", exp):
+        raise ValueError("invalid sha256 digest in catalog")
+    actual = _sha256_file(path).lower()
+    if actual != exp:
+        raise ValueError(f"checksum mismatch: expected {exp[:12]}..., got {actual[:12]}...")
+
+
+def _pack_local_source_to_tarball(src_dir, cache_path):
+    os.makedirs(ADDONS_CACHE_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".pack-", suffix=".tar.gz", dir=ADDONS_CACHE_DIR)
+    os.close(fd)
+    try:
+        src_real = os.path.realpath(src_dir)
+        with tarfile.open(tmp, "w:gz") as tf:
+            for root_dir, dirs, files in os.walk(src_real):
+                dirs.sort()
+                files.sort()
+                for name in dirs + files:
+                    full = os.path.join(root_dir, name)
+                    rel = os.path.relpath(full, src_real)
+                    if os.path.islink(full):
+                        continue
+                    tf.add(full, arcname=rel, recursive=False)
+        os.replace(tmp, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _download_to_cache(archive_url, cache_path, expected_sha256=""):
+    url = str(archive_url or "").strip()
+    if not url.startswith("https://"):
+        raise ValueError("archiveUrl must use https://")
+    os.makedirs(ADDONS_CACHE_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".dl-", suffix=".tar.gz", dir=ADDONS_CACHE_DIR)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "InDrop-Addons/1.0"})
+        total = 0
+        with os.fdopen(fd, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > ADDON_MAX_ARCHIVE_BYTES:
+                        raise ValueError("archive exceeds maximum allowed size")
+                    out_f.write(chunk)
+        _verify_sha256(tmp, expected_sha256)
+        os.replace(tmp, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_extract_tarball(tar_path, dest_dir):
+    """Safely extract a .tar.gz archive into dest_dir, rejecting traversal and unsafe members."""
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_real = os.path.realpath(dest_dir)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        # Pass 1: validate every member before writing anything
+        validated = []
+        for m in members:
+            name = m.name
+            if not name or chr(0) in name:
+                raise ValueError("unsafe tar member name")
+            norm = name.replace(chr(92), "/")
+            if norm.startswith("/"):
+                raise ValueError(f"absolute path in archive: {name!r}")
+            parts = [pt for pt in norm.split("/") if pt not in ("", ".")]
+            if any(pt == ".." for pt in parts):
+                raise ValueError(f"path traversal in archive: {name!r}")
+            if not parts:
+                continue
+            if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                raise ValueError(f"unsupported special file in archive: {name!r}")
+            target = os.path.realpath(os.path.join(dest_real, *parts))
+            if not target.startswith(dest_real + os.sep):
+                raise ValueError(f"archive member escapes target dir: {name!r}")
+            if m.issym() or m.islnk():
+                link = m.linkname or ""
+                if not link or os.path.isabs(link) or chr(0) in link:
+                    raise ValueError(f"unsafe link target in archive: {name!r} -> {link!r}")
+                link_base = os.path.dirname(target) if m.issym() else dest_real
+                link_target = os.path.realpath(os.path.join(link_base, link))
+                if not link_target.startswith(dest_real + os.sep):
+                    raise ValueError(f"link escapes target dir: {name!r} -> {link!r}")
+            elif not (m.isdir() or m.isreg()):
+                raise ValueError(f"unsupported tar entry type: {name!r}")
+            validated.append((m, target))
+
+        # Pass 2: extract validated members
+        for m, target in validated:
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+            elif m.isreg():
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                src_f = tf.extractfile(m)
+                if src_f is None:
+                    continue
+                with src_f, open(target, "wb") as out_f:
+                    shutil.copyfileobj(src_f, out_f)
+                mode = stat.S_IMODE(m.mode) & 0o777
+                if mode:
+                    os.chmod(target, mode)
+            elif m.issym():
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.symlink(m.linkname, target)
+            elif m.islnk():
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                link_src = os.path.realpath(os.path.join(dest_real, m.linkname))
+                os.link(link_src, target)
+
+
+def _addon_cache_stats():
+    count, total_bytes = 0, 0
+    if not os.path.isdir(ADDONS_CACHE_DIR):
+        return {"count": 0, "bytes": 0}
+    try:
+        with os.scandir(ADDONS_CACHE_DIR) as it:
+            for entry in it:
+                if entry.name.endswith(".tar.gz") and entry.is_file(follow_symlinks=False):
+                    try:
+                        total_bytes += entry.stat(follow_symlinks=False).st_size
+                        count += 1
+                    except OSError:
+                        pass
+    except OSError:
+        return {"count": 0, "bytes": 0}
+    return {"count": count, "bytes": total_bytes}
 
 
 def load_addons_config():
@@ -1072,8 +1251,12 @@ def load_catalog():
         aid = item.get("id")
         if not isinstance(aid, str) or not ADDON_ID_RE.match(aid):
             continue
+        atype = str(item.get("type") or "addon")
+        if atype not in ("addon", "companion"):
+            atype = "addon"
         out.append({
             "id": aid,
+            "type": atype,
             "name": str(item.get("name") or aid),
             "version": str(item.get("version") or ""),
             "author": str(item.get("author") or ""),
@@ -1081,6 +1264,11 @@ def load_catalog():
             "url": str(item.get("url") or ""),
             "deviceKinds": [str(k) for k in (item.get("deviceKinds") or []) if isinstance(k, str)],
             "source": str(item.get("source") or ""),
+            "archiveUrl": str(item.get("archiveUrl") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "binary": str(item.get("binary") or ""),
+            "package": str(item.get("package") or ""),
+            "vendorIds": [str(v) for v in (item.get("vendorIds") or []) if isinstance(v, str)],
         })
     return out
 
@@ -1149,6 +1337,7 @@ def load_installed_addons():
                 pass
         installed.append({
             "id": name,
+            "type": "addon",
             "name": str(m.get("name") or name),
             "version": str(m.get("version") or ""),
             "author": str(m.get("author") or ""),
@@ -1156,6 +1345,7 @@ def load_installed_addons():
             "url": str(m.get("url") or ""),
             "deviceKinds": [str(k) for k in (m.get("deviceKinds") or []) if isinstance(k, str)],
             "enabled": bool(enabled_map.get(name, False)),
+            "recommended": False,
             "cardQmlPath": card_qml_path,
             "backendPath": backend_path,
             "status": _read_cached_status(m),
@@ -1163,15 +1353,73 @@ def load_installed_addons():
     return installed
 
 
-def build_addons_payload():
+def _connected_vendor_ids(devices):
+    vendors = set()
+    for d in (devices or []):
+        if not isinstance(d, dict):
+            continue
+        v = _norm_vendor(d.get("vendor") or "")
+        if v:
+            vendors.add(v)
+        if d.get("logitech"):
+            vendors.add(_norm_vendor(LOGITECH))
+        dev_id = str(d.get("id") or "")
+        m = re.match(r"^[0-9a-fA-F]+/([0-9a-fA-F]+)/[0-9a-fA-F]+:", dev_id)
+        if m:
+            nv = _norm_vendor(m.group(1))
+            if nv:
+                vendors.add(nv)
+    return vendors
+
+
+def build_addons_payload(devices=None):
     installed = load_installed_addons()
     installed_ids = {a["id"] for a in installed}
-    available = [
-        {k: v for k, v in item.items() if k != "source"}
-        for item in load_catalog()
-        if item["id"] not in installed_ids
-    ]
-    return {"installed": installed, "available": available}
+    connected_vendors = _connected_vendor_ids(devices)
+    available = []
+    for item in load_catalog():
+        item_vendors = {_norm_vendor(v) for v in item.get("vendorIds", []) if _norm_vendor(v)}
+        recommended = bool(item_vendors & connected_vendors)
+        if item["type"] == "companion":
+            binary = item.get("binary") or ""
+            is_inst = bool(binary and shutil.which(binary))
+            pub = {
+                "id": item["id"],
+                "type": "companion",
+                "name": item["name"],
+                "version": item["version"],
+                "author": item["author"],
+                "description": item["description"],
+                "url": item["url"],
+                "binary": binary,
+                "package": item.get("package") or "",
+                "vendorIds": item.get("vendorIds") or [],
+                "recommended": recommended,
+                "enabled": is_inst,
+                "cardQmlPath": "",
+                "backendPath": "",
+                "status": {},
+            }
+            if is_inst:
+                installed.append(pub)
+            else:
+                available.append(pub)
+        else:
+            if item["id"] not in installed_ids:
+                pub = {
+                    "id": item["id"],
+                    "type": "addon",
+                    "name": item["name"],
+                    "version": item["version"],
+                    "author": item["author"],
+                    "description": item["description"],
+                    "url": item["url"],
+                    "deviceKinds": item["deviceKinds"],
+                    "recommended": recommended,
+                }
+                available.append(pub)
+    available.sort(key=lambda a: (0 if a.get("recommended") else 1))
+    return {"installed": installed, "available": available, "cache": _addon_cache_stats()}
 
 
 def _run_addon_backend(addon_dir, manifest, args):
@@ -1200,35 +1448,105 @@ def _run_addon_backend(addon_dir, manifest, args):
     return parsed if parsed is not None else {"ok": True, "stdout": out}
 
 
+def _launch_companion_install(entry):
+    binary = entry.get("binary") or ""
+    pkg = entry.get("package") or ""
+    if binary and shutil.which(binary):
+        return {"ok": True, "id": entry["id"], "alreadyInstalled": True, "addons": build_addons_payload(devices)}
+    if not PKG_NAME_RE.match(pkg):
+        raise ValueError(f"invalid companion package name: {pkg!r}")
+    if entry["id"] == "solaar":
+        res = cmd_solaar_install()
+        res["id"] = entry["id"]
+        res["addons"] = build_addons_payload()
+        return res
+    launcher = which_omarchy("omarchy-launch-floating-terminal-with-presentation")
+    pkg_add = which_omarchy("omarchy-pkg-add")
+    qpkg = shlex.quote(pkg)
+    if launcher and pkg_add:
+        cmd = [launcher, f"{pkg_add} {qpkg}"]
+    else:
+        term = shutil.which("xdg-terminal-exec")
+        if not term:
+            raise RuntimeError("no terminal launcher found (omarchy-launch-floating-terminal-with-presentation or xdg-terminal-exec)")
+        cmd = [term, "-e", "bash", "-c", f"sudo pacman -S --needed {qpkg}; read -rp 'Press Enter to close'"]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "id": entry["id"], "launched": True, "addons": build_addons_payload()}
+
+
+def _launch_companion_uninstall(entry):
+    pkg = entry.get("package") or ""
+    if not PKG_NAME_RE.match(pkg):
+        raise ValueError(f"invalid companion package name: {pkg!r}")
+    launcher = which_omarchy("omarchy-launch-floating-terminal-with-presentation")
+    qpkg = shlex.quote(pkg)
+    if launcher:
+        cmd = [launcher, f"sudo pacman -Rns {qpkg}"]
+    else:
+        term = shutil.which("xdg-terminal-exec")
+        if not term:
+            raise RuntimeError("no terminal launcher found (omarchy-launch-floating-terminal-with-presentation or xdg-terminal-exec)")
+        cmd = [term, "-e", "bash", "-c", f"sudo pacman -Rns {qpkg}; read -rp 'Press Enter to close'"]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "id": entry["id"], "launched": True, "addons": build_addons_payload()}
+
+
 def cmd_addons_list():
-    return {"ok": True, "addons": build_addons_payload()}
+    try:
+        devices, _ = build_devices()
+    except Exception:
+        devices = []
+    return {"ok": True, "addons": build_addons_payload(devices)}
 
 
 def cmd_addons_install(addon_id):
     validate_addon_id(addon_id)
-    dest = addon_install_dir(addon_id)
-    if os.path.isdir(dest) and os.path.isfile(os.path.join(dest, "addon.json")):
-        return {"ok": True, "id": addon_id, "alreadyInstalled": True, "addons": build_addons_payload()}
     entry = next((c for c in load_catalog() if c["id"] == addon_id), None)
     if not entry:
         raise ValueError(f"unknown add-on: {addon_id}")
-    source_rel = entry.get("source") or ""
-    src_dir = safe_relpath(PLUGIN_DIR, source_rel)
-    if not os.path.isdir(src_dir) or not os.path.isfile(os.path.join(src_dir, "addon.json")):
-        raise RuntimeError(f"add-on source is missing: {addon_id}")
-    manifest = _read_addon_manifest(src_dir, expected_id=addon_id)
+    if entry["type"] == "companion":
+        return _launch_companion_install(entry)
+    dest = addon_install_dir(addon_id)
+    if os.path.isdir(dest) and os.path.isfile(os.path.join(dest, "addon.json")):
+        return {"ok": True, "id": addon_id, "alreadyInstalled": True, "addons": build_addons_payload()}
+
+    cache_path = addon_cache_path(addon_id, entry.get("version") or "0.0.0")
+    expected_sha = entry.get("sha256") or ""
+    from_cache = False
+    if os.path.isfile(cache_path):
+        _verify_sha256(cache_path, expected_sha)
+        from_cache = True
+    elif entry.get("archiveUrl"):
+        _download_to_cache(entry["archiveUrl"], cache_path, expected_sha)
+    else:
+        source_rel = entry.get("source") or ""
+        src_dir = safe_relpath(PLUGIN_DIR, source_rel)
+        if not os.path.isdir(src_dir) or not os.path.isfile(os.path.join(src_dir, "addon.json")):
+            raise RuntimeError(f"add-on source is missing: {addon_id}")
+        _read_addon_manifest(src_dir, expected_id=addon_id)
+        _pack_local_source_to_tarball(src_dir, cache_path)
+        _verify_sha256(cache_path, expected_sha)
+
     os.makedirs(ADDONS_DIR, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix=f".{addon_id}.", dir=ADDONS_DIR)
-    stage = os.path.join(tmp_dir, addon_id)
+    stage = os.path.join(tmp_dir, "extract")
     try:
-        shutil.copytree(src_dir, stage)
+        _safe_extract_tarball(cache_path, stage)
+        content_root = stage
+        if not os.path.isfile(os.path.join(stage, "addon.json")):
+            subs = [e for e in os.listdir(stage) if os.path.isdir(os.path.join(stage, e))]
+            if len(subs) == 1 and os.path.isfile(os.path.join(stage, subs[0], "addon.json")):
+                content_root = os.path.join(stage, subs[0])
+        manifest = _read_addon_manifest(content_root, expected_id=addon_id)
         if manifest.get("backend"):
-            bpath = safe_relpath(stage, manifest["backend"])
+            bpath = safe_relpath(content_root, manifest["backend"])
             if os.path.isfile(bpath):
                 os.chmod(bpath, 0o755)
         if os.path.exists(dest):
             shutil.rmtree(dest)
-        os.replace(stage, dest)
+        os.replace(content_root, dest)
     finally:
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1236,7 +1554,7 @@ def cmd_addons_install(addon_id):
         cfg = load_addons_config()
         cfg["enabled"][addon_id] = False
         save_addons_config(cfg)
-    return {"ok": True, "id": addon_id, "addons": build_addons_payload()}
+    return {"ok": True, "id": addon_id, "fromCache": from_cache, "addons": build_addons_payload()}
 
 
 def cmd_addons_enable(addon_id):
@@ -1284,6 +1602,9 @@ def cmd_addons_disable(addon_id):
 
 def cmd_addons_uninstall(addon_id):
     validate_addon_id(addon_id)
+    entry = next((c for c in load_catalog() if c["id"] == addon_id), None)
+    if entry and entry["type"] == "companion":
+        return _launch_companion_uninstall(entry)
     adir = addon_install_dir(addon_id)
     if not os.path.isdir(adir):
         raise ValueError(f"add-on is not installed: {addon_id}")
@@ -1308,6 +1629,34 @@ def cmd_addons_uninstall(addon_id):
         raise ValueError("refusing to remove path outside addons directory")
     shutil.rmtree(dest_real)
     return {"ok": True, "id": addon_id, "addons": build_addons_payload()}
+
+
+def cmd_addons_open(addon_id):
+    validate_addon_id(addon_id)
+    entry = next((c for c in load_catalog() if c["id"] == addon_id and c["type"] == "companion"), None)
+    if not entry:
+        raise ValueError(f"unknown companion app: {addon_id}")
+    binary = entry.get("binary") or ""
+    path = shutil.which(binary) if binary else None
+    if not path:
+        raise RuntimeError(f"companion app is not installed: {addon_id}")
+    subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "id": addon_id, "launched": True, "addons": build_addons_payload()}
+
+
+def cmd_addons_clear_cache():
+    removed = 0
+    if os.path.isdir(ADDONS_CACHE_DIR):
+        with os.scandir(ADDONS_CACHE_DIR) as it:
+            for entry in it:
+                if entry.name.endswith(".tar.gz") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except FileNotFoundError:
+                        pass
+    return {"ok": True, "removed": removed, "addons": build_addons_payload()}
 
 
 def cmd_addons_run(addon_id, args):
@@ -1579,6 +1928,10 @@ def main(argv):
                 res = cmd_addons_disable(rest[0])
             elif sub == "run" and len(rest) >= 2:
                 res = cmd_addons_run(rest[0], rest[1:])
+            elif sub == "open" and len(rest) == 1:
+                res = cmd_addons_open(rest[0])
+            elif sub == "clear-cache" and not rest:
+                res = cmd_addons_clear_cache()
             else:
                 log(cmd, "unknown addons subcommand")
                 print(__doc__)
