@@ -64,6 +64,8 @@ ADDON_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ADDON_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9@._+-]{0,63}$")
 ADDON_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+ADDON_MAX_EXTRACT_BYTES = 100 * 1024 * 1024
+ADDON_MAX_ARCHIVE_MEMBERS = 2000
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOG_FILE = os.path.join(STATE_DIR, "indrop.log")
 LOG_MAX = 256 * 1024
@@ -1116,7 +1118,7 @@ def _verify_sha256(path, expected):
         raise ValueError(f"checksum mismatch: expected {exp[:12]}..., got {actual[:12]}...")
 
 
-def _pack_local_source_to_tarball(src_dir, cache_path):
+def _pack_local_source_to_tarball(src_dir, cache_path, expected_sha256=""):
     os.makedirs(ADDONS_CACHE_DIR, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".pack-", suffix=".tar.gz", dir=ADDONS_CACHE_DIR)
     os.close(fd)
@@ -1132,6 +1134,7 @@ def _pack_local_source_to_tarball(src_dir, cache_path):
                     if os.path.islink(full):
                         continue
                     tf.add(full, arcname=rel, recursive=False)
+        _verify_sha256(tmp, expected_sha256)
         os.replace(tmp, cache_path)
     except Exception:
         try:
@@ -1139,6 +1142,13 @@ def _pack_local_source_to_tarball(src_dir, cache_path):
         except OSError:
             pass
         raise
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl or "").lower().startswith("https://"):
+            raise ValueError("archive redirect must use https://")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _download_to_cache(archive_url, cache_path, expected_sha256=""):
@@ -1149,9 +1159,10 @@ def _download_to_cache(archive_url, cache_path, expected_sha256=""):
     fd, tmp = tempfile.mkstemp(prefix=".dl-", suffix=".tar.gz", dir=ADDONS_CACHE_DIR)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "InDrop-Addons/1.0"})
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
         total = 0
         with os.fdopen(fd, "wb") as out_f:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with opener.open(req, timeout=30) as resp:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -1174,10 +1185,15 @@ def _safe_extract_tarball(tar_path, dest_dir):
     """Safely extract a .tar.gz archive into dest_dir, rejecting traversal and unsafe members."""
     os.makedirs(dest_dir, exist_ok=True)
     dest_real = os.path.realpath(dest_dir)
+    dest_prefix = dest_real.rstrip(os.sep) + os.sep
     with tarfile.open(tar_path, "r:gz") as tf:
         members = tf.getmembers()
+        if len(members) > ADDON_MAX_ARCHIVE_MEMBERS:
+            raise ValueError("archive contains too many entries")
         # Pass 1: validate every member before writing anything
         validated = []
+        seen_paths = {}
+        symlink_paths = set()
         for m in members:
             name = m.name
             if not name or chr(0) in name:
@@ -1192,41 +1208,89 @@ def _safe_extract_tarball(tar_path, dest_dir):
                 continue
             if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
                 raise ValueError(f"unsupported special file in archive: {name!r}")
-            target = os.path.realpath(os.path.join(dest_real, *parts))
-            if not target.startswith(dest_real + os.sep):
+            rel_key = "/".join(parts)
+            target = os.path.normpath(os.path.join(dest_real, *parts))
+            if not target.startswith(dest_prefix):
                 raise ValueError(f"archive member escapes target dir: {name!r}")
-            if m.issym() or m.islnk():
-                link = m.linkname or ""
-                if not link or os.path.isabs(link) or chr(0) in link:
-                    raise ValueError(f"unsafe link target in archive: {name!r} -> {link!r}")
-                link_base = os.path.dirname(target) if m.issym() else dest_real
-                link_target = os.path.realpath(os.path.join(link_base, link))
-                if not link_target.startswith(dest_real + os.sep):
-                    raise ValueError(f"link escapes target dir: {name!r} -> {link!r}")
-            elif not (m.isdir() or m.isreg()):
+            kind = "dir" if m.isdir() else ("reg" if m.isreg() else ("sym" if m.issym() else ("lnk" if m.islnk() else "")))
+            if not kind:
                 raise ValueError(f"unsupported tar entry type: {name!r}")
-            validated.append((m, target))
+            if rel_key in seen_paths and not (seen_paths[rel_key] == "dir" and kind == "dir"):
+                raise ValueError(f"conflicting duplicate archive entry: {name!r}")
+            seen_paths[rel_key] = kind
+            link_norm = None
+            if m.issym() or m.islnk():
+                link = (m.linkname or "").replace(chr(92), "/")
+                if not link or link.startswith("/") or chr(0) in link:
+                    raise ValueError(f"unsafe link target in archive: {name!r} -> {m.linkname!r}")
+                link_base = os.path.dirname(target) if m.issym() else dest_real
+                link_target = os.path.normpath(os.path.join(link_base, link))
+                if not link_target.startswith(dest_prefix):
+                    raise ValueError(f"link escapes target dir: {name!r} -> {m.linkname!r}")
+                link_norm = os.path.relpath(link_target, dest_real).replace(os.sep, "/")
+                if m.issym():
+                    symlink_paths.add(rel_key)
+            validated.append((m, parts, rel_key, target, link_norm))
 
-        # Pass 2: extract validated members
-        for m, target in validated:
+        # Reject any member whose ancestor traverses a symlink or links to a symlink
+        # (blocks two-pass chained-symlink tar-slip attacks).
+        for m, parts, rel_key, target, link_norm in validated:
+            for i in range(1, len(parts)):
+                if "/".join(parts[:i]) in symlink_paths:
+                    raise ValueError(f"archive member traverses symlink: {m.name!r}")
+            if link_norm is not None:
+                lparts = link_norm.split("/")
+                for i in range(1, len(lparts) + 1):
+                    if "/".join(lparts[:i]) in symlink_paths:
+                        raise ValueError(f"chained link not allowed in archive: {m.name!r}")
+
+        # Pass 2a: extract directories and regular files first with bounded size
+        total_bytes = 0
+        links = []
+        for m, parts, rel_key, target, link_norm in validated:
             if m.isdir():
                 os.makedirs(target, exist_ok=True)
             elif m.isreg():
-                os.makedirs(os.path.dirname(target), exist_ok=True)
+                parent = os.path.dirname(target)
+                os.makedirs(parent, exist_ok=True)
+                parent_real = os.path.realpath(parent)
+                if parent_real != dest_real and not parent_real.startswith(dest_prefix):
+                    raise ValueError(f"archive member parent escapes target dir: {m.name!r}")
                 src_f = tf.extractfile(m)
                 if src_f is None:
                     continue
-                with src_f, open(target, "wb") as out_f:
-                    shutil.copyfileobj(src_f, out_f)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(target, flags, 0o644)
+                with src_f, os.fdopen(fd, "wb") as out_f:
+                    while True:
+                        chunk = src_f.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > ADDON_MAX_EXTRACT_BYTES:
+                            raise ValueError("extracted archive exceeds maximum allowed size")
+                        out_f.write(chunk)
                 mode = stat.S_IMODE(m.mode) & 0o777
                 if mode:
-                    os.chmod(target, mode)
-            elif m.issym():
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                os.symlink(m.linkname, target)
+                    os.chmod(target, mode | 0o600)
+            else:
+                links.append((m, target, link_norm))
+
+        # Pass 2b: extract validated links after regular files and re-verify on disk
+        for m, target, link_norm in links:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if m.issym():
+                link = (m.linkname or "").replace(chr(92), "/")
+                resolved = os.path.realpath(os.path.join(os.path.dirname(target), link))
+                if not resolved.startswith(dest_prefix):
+                    raise ValueError(f"symlink escapes target dir: {m.name!r}")
+                os.symlink(link, target)
             elif m.islnk():
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                link_src = os.path.realpath(os.path.join(dest_real, m.linkname))
+                link_src = os.path.normpath(os.path.join(dest_real, link_norm))
+                if not os.path.isfile(link_src) or os.path.islink(link_src):
+                    raise ValueError(f"hardlink target is not a regular file: {m.name!r}")
+                if not os.path.realpath(link_src).startswith(dest_prefix):
+                    raise ValueError(f"hardlink escapes target dir: {m.name!r}")
                 os.link(link_src, target)
 
 
@@ -1482,7 +1546,7 @@ def _launch_companion_install(entry):
     binary = entry.get("binary") or ""
     pkg = entry.get("package") or ""
     if binary and shutil.which(binary):
-        return {"ok": True, "id": entry["id"], "alreadyInstalled": True, "addons": build_addons_payload(devices)}
+        return {"ok": True, "id": entry["id"], "alreadyInstalled": True, "addons": build_addons_payload()}
     if not PKG_NAME_RE.match(pkg):
         raise ValueError(f"invalid companion package name: {pkg!r}")
     if entry["id"] == "solaar":
@@ -1539,51 +1603,53 @@ def cmd_addons_install(addon_id):
     if entry["type"] == "companion":
         return _launch_companion_install(entry)
     dest = addon_install_dir(addon_id)
-    if os.path.isdir(dest) and os.path.isfile(os.path.join(dest, "addon.json")):
-        return {"ok": True, "id": addon_id, "alreadyInstalled": True, "addons": build_addons_payload()}
+    with file_lock(os.path.join(ADDONS_DIR, f".{addon_id}")):
+        if os.path.isdir(dest) and os.path.isfile(os.path.join(dest, "addon.json")):
+            return {"ok": True, "id": addon_id, "alreadyInstalled": True, "addons": build_addons_payload()}
 
-    cache_path = addon_cache_path(addon_id, entry.get("version") or "0.0.0")
-    expected_sha = entry.get("sha256") or ""
-    from_cache = False
-    if os.path.isfile(cache_path):
-        _verify_sha256(cache_path, expected_sha)
-        from_cache = True
-    elif entry.get("archiveUrl"):
-        _download_to_cache(entry["archiveUrl"], cache_path, expected_sha)
-    else:
-        source_rel = entry.get("source") or ""
-        src_dir = safe_relpath(PLUGIN_DIR, source_rel)
-        if not os.path.isdir(src_dir) or not os.path.isfile(os.path.join(src_dir, "addon.json")):
-            raise RuntimeError(f"add-on source is missing: {addon_id}")
-        _read_addon_manifest(src_dir, expected_id=addon_id)
-        _pack_local_source_to_tarball(src_dir, cache_path)
-        _verify_sha256(cache_path, expected_sha)
+        cache_path = addon_cache_path(addon_id, entry.get("version") or "0.0.0")
+        expected_sha = entry.get("sha256") or ""
+        from_cache = False
+        if os.path.isfile(cache_path):
+            _verify_sha256(cache_path, expected_sha)
+            from_cache = True
+        elif entry.get("archiveUrl"):
+            _download_to_cache(entry["archiveUrl"], cache_path, expected_sha)
+        else:
+            source_rel = entry.get("source") or ""
+            src_dir = safe_relpath(PLUGIN_DIR, source_rel)
+            if not os.path.isdir(src_dir) or not os.path.isfile(os.path.join(src_dir, "addon.json")):
+                raise RuntimeError(f"add-on source is missing: {addon_id}")
+            _read_addon_manifest(src_dir, expected_id=addon_id)
+            _pack_local_source_to_tarball(src_dir, cache_path, expected_sha)
 
-    os.makedirs(ADDONS_DIR, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix=f".{addon_id}.", dir=ADDONS_DIR)
-    stage = os.path.join(tmp_dir, "extract")
-    try:
-        _safe_extract_tarball(cache_path, stage)
-        content_root = stage
-        if not os.path.isfile(os.path.join(stage, "addon.json")):
-            subs = [e for e in os.listdir(stage) if os.path.isdir(os.path.join(stage, e))]
-            if len(subs) == 1 and os.path.isfile(os.path.join(stage, subs[0], "addon.json")):
-                content_root = os.path.join(stage, subs[0])
-        manifest = _read_addon_manifest(content_root, expected_id=addon_id)
-        if manifest.get("backend"):
-            bpath = safe_relpath(content_root, manifest["backend"])
-            if os.path.isfile(bpath):
-                os.chmod(bpath, 0o755)
-        if os.path.exists(dest):
-            shutil.rmtree(dest)
-        os.replace(content_root, dest)
-    finally:
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-    with file_lock(ADDONS_CONFIG):
-        cfg = load_addons_config()
-        cfg["enabled"][addon_id] = False
-        save_addons_config(cfg)
+        os.makedirs(ADDONS_DIR, exist_ok=True)
+        tmp_dir = tempfile.mkdtemp(prefix=f".{addon_id}.", dir=ADDONS_DIR)
+        stage = os.path.join(tmp_dir, "extract")
+        try:
+            _safe_extract_tarball(cache_path, stage)
+            content_root = stage
+            if not os.path.isfile(os.path.join(stage, "addon.json")):
+                subs = [e for e in os.listdir(stage) if os.path.isdir(os.path.join(stage, e))]
+                if len(subs) == 1 and os.path.isfile(os.path.join(stage, subs[0], "addon.json")):
+                    content_root = os.path.join(stage, subs[0])
+            manifest = _read_addon_manifest(content_root, expected_id=addon_id)
+            if manifest.get("backend"):
+                bpath = safe_relpath(content_root, manifest["backend"])
+                if os.path.isfile(bpath):
+                    os.chmod(bpath, 0o755)
+            if os.path.islink(dest) or os.path.isfile(dest):
+                os.unlink(dest)
+            elif os.path.isdir(dest):
+                shutil.rmtree(dest)
+            os.replace(content_root, dest)
+        finally:
+            if os.path.exists(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        with file_lock(ADDONS_CONFIG):
+            cfg = load_addons_config()
+            cfg["enabled"][addon_id] = False
+            save_addons_config(cfg)
     return {"ok": True, "id": addon_id, "fromCache": from_cache, "addons": build_addons_payload()}
 
 
@@ -1636,28 +1702,29 @@ def cmd_addons_uninstall(addon_id):
     if entry and entry["type"] == "companion":
         return _launch_companion_uninstall(entry)
     adir = addon_install_dir(addon_id)
-    if not os.path.isdir(adir):
-        raise ValueError(f"add-on is not installed: {addon_id}")
-    try:
-        manifest = _read_addon_manifest(adir, expected_id=addon_id)
-    except (OSError, ValueError):
-        manifest = {}
-    lifecycle = manifest.get("lifecycle") if isinstance(manifest.get("lifecycle"), dict) else {}
-    hook_args = lifecycle.get("uninstall")
-    if isinstance(hook_args, list) and hook_args and manifest.get("backend"):
+    with file_lock(os.path.join(ADDONS_DIR, f".{addon_id}")):
+        if not os.path.isdir(adir):
+            raise ValueError(f"add-on is not installed: {addon_id}")
         try:
-            _run_addon_backend(adir, manifest, hook_args)
-        except Exception as e:
-            log("addons", f"uninstall hook for {addon_id} failed: {e}")
-    with file_lock(ADDONS_CONFIG):
-        cfg = load_addons_config()
-        cfg["enabled"].pop(addon_id, None)
-        save_addons_config(cfg)
-    base_real = os.path.realpath(ADDONS_DIR)
-    dest_real = os.path.realpath(adir)
-    if not dest_real.startswith(base_real + os.sep):
-        raise ValueError("refusing to remove path outside addons directory")
-    shutil.rmtree(dest_real)
+            manifest = _read_addon_manifest(adir, expected_id=addon_id)
+        except (OSError, ValueError):
+            manifest = {}
+        lifecycle = manifest.get("lifecycle") if isinstance(manifest.get("lifecycle"), dict) else {}
+        hook_args = lifecycle.get("uninstall")
+        if isinstance(hook_args, list) and hook_args and manifest.get("backend"):
+            try:
+                _run_addon_backend(adir, manifest, hook_args)
+            except Exception as e:
+                log("addons", f"uninstall hook for {addon_id} failed: {e}")
+        with file_lock(ADDONS_CONFIG):
+            cfg = load_addons_config()
+            cfg["enabled"].pop(addon_id, None)
+            save_addons_config(cfg)
+        base_real = os.path.realpath(ADDONS_DIR)
+        dest_real = os.path.realpath(adir)
+        if not dest_real.startswith(base_real + os.sep):
+            raise ValueError("refusing to remove path outside addons directory")
+        shutil.rmtree(dest_real)
     return {"ok": True, "id": addon_id, "addons": build_addons_payload()}
 
 
@@ -1711,7 +1778,7 @@ def cmd_list():
             "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed")),
             "showKeyboardPointers": bool(load_state().get("showKeyboardPointers")),
             "snapSliders": slider_snap_state(),
-            "addons": build_addons_payload()}
+            "addons": build_addons_payload(devices)}
 
 
 def cmd_set(devid, key, raw):

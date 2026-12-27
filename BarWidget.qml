@@ -28,6 +28,7 @@ BarWidget {
   property var addonsCache: ({ count: 0, bytes: 0 })
   property var addonSlots: []
   property bool addonsView: false
+  onAddonsViewChanged: if (addonsView) { root.finishEditing(true); root.cancelResetConfirm() }
   property var addonQueue: []
   property bool persisting: true
   property bool logitech: false
@@ -362,6 +363,7 @@ BarWidget {
 
   Process {
     id: solaarProc
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.onBackendError(text) }
     onExited: {
       if (root.solaarQueue.length > 0) Qt.callLater(root.pumpSolaar)
       else Qt.callLater(root.refresh)
@@ -420,6 +422,7 @@ BarWidget {
 
   Process {
     id: addonProc
+    property string activeKey: ""
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -427,16 +430,23 @@ BarWidget {
           var r = JSON.parse(text)
           if (r && r.ok === false) {
             root.errorText = String(r.error || "error").slice(0, 200)
-          } else {
-            if (r && r.addons) root.applyAddonsPayload(r.addons)
+            root.actionErrorActive = true
+          } else if (r && r.ok === true) {
+            if (r.addons) root.applyAddonsPayload(r.addons)
             root.errorText = ""
+            root.actionErrorActive = false
+          } else {
+            root.errorText = strings.t("error.backend")
+            root.actionErrorActive = true
           }
         } catch (e) {
           root.errorText = strings.t("error.backend")
+          root.actionErrorActive = true
         }
       }
     }
     onExited: {
+      activeKey = ""
       if (root.addonQueue.length > 0) Qt.callLater(root.pumpAddon)
       else Qt.callLater(root.refresh)
     }
@@ -446,11 +456,17 @@ BarWidget {
     if (addonProc.running || addonQueue.length === 0) return
     var nextArgs = addonQueue[0]
     addonQueue = addonQueue.slice(1)
+    addonProc.activeKey = JSON.stringify(nextArgs)
     addonProc.command = [root.backend, "addons"].concat(nextArgs)
     addonProc.running = true
   }
 
   function runAddonCli(args) {
+    var key = JSON.stringify(args)
+    if (addonProc.running && addonProc.activeKey === key) return
+    for (var i = 0; i < addonQueue.length; i++) {
+      if (JSON.stringify(addonQueue[i]) === key) return
+    }
     addonQueue = addonQueue.concat([args])
     pumpAddon()
   }
@@ -1777,7 +1793,7 @@ BarWidget {
         width: parent ? parent.width : 0
         visible: applies && status === Loader.Ready
         active: applies && !!modelData.cardQmlPath
-        source: active ? ("file://" + modelData.cardQmlPath) : ""
+        source: active ? Util.fileUrl(modelData.cardQmlPath) : ""
         onLoaded: {
           if (!item) return
           item.dev = Qt.binding(function() { return card.dev })
