@@ -719,11 +719,9 @@ BarWidget {
     property real knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38))
     property real liveValue: value
   
-    // macOS-style notches. When > 1, that many evenly-spaced tick marks are cut
-    // into the track (drawn in the panel background color, so only the part
-    // crossing the track shows). Purely visual — snapping is the caller's job via
-    // `integer`/`step` or an index-based value. Default 0 leaves the track plain.
-    property int tickCount: 0
+    // Notches cut into the track at the supplied fractions. The caller supplies
+    // positions using the same value-to-position mapping as the knob.
+    property var ticks: []
     property color tickColor: bar ? bar.background : Commons.Color.background
   
     onValueChanged: if (!dragging) liveValue = value
@@ -776,15 +774,17 @@ BarWidget {
     }
   
     Repeater {
-      model: root.tickCount > 1 ? root.tickCount : 0
+      model: root.ticks
       Rectangle {
-        required property int index
-        width: Math.max(1, Style.space(2))
+        required property var modelData
+        objectName: "sliderTick"
+        readonly property real tickValue: modelData.value
+        width: modelData.major ? Math.max(2, Style.space(3)) : Math.max(1, Style.space(1.5))
         height: root.trackHeight + Style.space(4)
         radius: 1
         color: root.tickColor
         anchors.verticalCenter: track.verticalCenter
-        x: root.trackX(index / (root.tickCount - 1)) - width / 2
+        x: root.trackX(modelData.fraction) - width / 2
       }
     }
   
@@ -883,7 +883,22 @@ BarWidget {
     property real origin: 1
     property bool logarithmic: false
     property bool big: false
-    property int tickCount: 9
+    readonly property var quarterTicks: {
+      var out = []
+      if (sr.maximum < sr.minimum) return out
+      var first = Math.ceil(sr.minimum * 4 - 0.000001)
+      var last = Math.floor(sr.maximum * 4 + 0.000001)
+      for (var i = first; i <= last; i++) {
+        var v = i / 4
+        var frac = (sr.toSlider(v) - slider.minimum) / slider.range
+        out.push({
+          value: v,
+          fraction: Math.max(0, Math.min(1, frac)),
+          major: i % 4 === 0
+        })
+      }
+      return out
+    }
     property string minLabel: strings.t("scale.slower")
     property string maxLabel: strings.t("scale.faster")
     property string note: ""
@@ -1284,7 +1299,7 @@ BarWidget {
         minimum: sr.toSlider(sr.minimum)
         maximum: sr.toSlider(sr.maximum)
         step: sr.logarithmic ? (sr.toSlider(sr.maximum) - sr.toSlider(sr.minimum)) / 100 : sr.step
-        tickCount: sr.tickCount
+        ticks: sr.quarterTicks
         onDraggingChanged: {
           if (dragging) root.finishEditing(false)
           root.dragging = dragging

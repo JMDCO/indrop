@@ -999,5 +999,58 @@ class TestSliderEditDismissal(unittest.TestCase):
         self.assertIn("editField.focus = false", end)
 
 
+class TestSliderTicks(unittest.TestCase):
+    def test_quarter_ticks_follow_slider_scale(self):
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if not js_exe:
+            self.skipTest("node/bun not installed on PATH")
+        qml = read_text(QML_WIDGET)
+        slider_row = qml.split("component SliderRow: Column {", 1)[1]
+        match = re.search(r"readonly property var quarterTicks: (\{.*?\n    \})", slider_row, re.S)
+        self.assertIsNotNone(match)
+        functions = []
+        for name in ("toSlider", "fromSlider", "quarterSnap"):
+            f = re.search(r"function " + name + r"\([^\n]*\) \{.*?\n    \}", slider_row, re.S)
+            self.assertIsNotNone(f, name)
+            functions.append(f.group(0))
+        self.assertIn("ticks: sr.quarterTicks", slider_row)
+        self.assertIn("x: root.trackX(modelData.fraction) - width / 2", qml)
+        harness = "\n".join(functions) + """
+var sr={minimum:0,maximum:2,logarithmic:false};
+var slider={}; sr.toSlider=toSlider;
+function ticks() {
+ slider.minimum=toSlider(sr.minimum);
+ slider.maximum=toSlider(sr.maximum);
+ slider.range=Math.max(0.0001,slider.maximum-slider.minimum);
+""" + match.group(1)[1:-1] + """
+}
+"""
+        harness += """
+function assert(c,m){if(!c)throw new Error(m);}
+[
+ [false,0,2,[0,.25,.5,.75,1,1.25,1.5,1.75,2]],
+ [true,.25,4,[.25,.5,.75,1,1.25,1.5,1.75,2,2.25,2.5,2.75,3,3.25,3.5,3.75,4]],
+ [true,.34,2.08,[.5,.75,1,1.25,1.5,1.75,2]],
+ [true,.25,2.5,[.25,.5,.75,1,1.25,1.5,1.75,2,2.25,2.5]]
+].forEach(function(c,idx){
+ sr.logarithmic=c[0];sr.minimum=c[1];sr.maximum=c[2];
+ var ts=ticks();
+ assert(JSON.stringify(ts.map(function(t){return t.value}))===JSON.stringify(c[3]),"tick values "+JSON.stringify(ts));
+ ts.forEach(function(t){
+   var f=sr.logarithmic ? Math.log(t.value/sr.minimum)/Math.log(sr.maximum/sr.minimum)
+                        : (t.value-sr.minimum)/(sr.maximum-sr.minimum);
+   assert(Math.abs(t.fraction-f)<1e-9,"position "+t.value);
+   assert(quarterSnap(t.value)===t.value,"snap "+t.value);
+   assert(t.major===(t.value%1===0),"major "+t.value);
+   if(idx<2 && t.value===1) assert(Math.abs(t.fraction-.5)<1e-9,"center");
+ });
+});
+console.log("TICKS_OK");
+"""
+        r = subprocess.run([js_exe, "-e", harness], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("TICKS_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
