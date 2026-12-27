@@ -1,0 +1,25 @@
+{
+  "id": "trackpad-autotune",
+  "name": "Adaptive Trackpad Tuning",
+  "version": "0.1.0",
+  "author": "nixfred",
+  "description": "Learns from touchpad gestures to gently tune pointer speed and scroll factor.",
+  "url": "https://github.com/JMDCO/indrop/pull/7",
+  "deviceKinds": [
+    "touchpad"
+  ],
+  "cardQml": "CardSection.qml",
+  "backend": "bin/indrop-autotune",
+  "statusFile": "indrop/autotune-status.json",
+  "lifecycle": {
+    "enable": [
+      "enable"
+    ],
+    "disable": [
+      "disable"
+    ],
+    "uninstall": [
+      "disable"
+    ]
+  }
+}

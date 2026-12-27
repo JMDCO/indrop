@@ -83,5 +83,17 @@
   "kbToggle.hide": "Hide keyboard mouse functions",
   "kbToggle.tooltip": "Some keyboards have a built-in mouse function (mouse keys).\nOnly useful if you've set it up on your keyboard.",
   "report.link": "Report an issue",
-  "report.tooltip": "Opens a pre-filled bug report on GitHub in your browser.\nNothing is sent until you submit it, and device names are left out."
+  "report.tooltip": "Opens a pre-filled bug report on GitHub in your browser.\nNothing is sent until you submit it, and device names are left out.",
+  "addons.title": "Add-ons",
+  "addons.tooltip": "Manage optional add-ons",
+  "addons.backTooltip": "Back to pointer devices",
+  "addons.back": "Back to devices",
+  "addons.installed": "Installed",
+  "addons.installedEmpty": "No add-ons installed yet.",
+  "addons.available": "Available",
+  "addons.availableEmpty": "All available add-ons are installed.",
+  "addons.install": "Install",
+  "addons.uninstall": "Uninstall",
+  "addons.learnMore": "Learn More",
+  "addons.byAuthor": "v%1 · by %2"
 }

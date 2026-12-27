@@ -23,6 +23,11 @@ BarWidget {
 
   property bool popupOpen: false
   property var devices: []
+  property var addonsInstalled: []
+  property var addonsAvailable: []
+  property var addonSlots: []
+  property bool addonsView: false
+  property var addonQueue: []
   property bool persisting: true
   property bool logitech: false
   property bool solaarInstalled: true
@@ -325,6 +330,7 @@ BarWidget {
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
           root.showKeyboardPointers = !!r.showKeyboardPointers
+          root.applyAddonsPayload(r.addons)
           root.loaded = true
         } catch (e) {
           root.errorText = strings.t("error.backend")
@@ -347,6 +353,82 @@ BarWidget {
     solaarQueue = solaarQueue.slice(1)
     solaarProc.command = nextCmd
     solaarProc.running = true
+  }
+
+  function applyAddonsPayload(ad) {
+    var inst = (ad && ad.installed) || []
+    var avail = (ad && ad.available) || []
+    root.addonsInstalled = inst
+    root.addonsAvailable = avail
+    var nextSlots = []
+    for (var i = 0; i < inst.length; i++) {
+      if (inst[i].enabled && inst[i].cardQmlPath) {
+        nextSlots.push({
+          id: inst[i].id,
+          deviceKinds: inst[i].deviceKinds || [],
+          cardQmlPath: inst[i].cardQmlPath
+        })
+      }
+    }
+    if (JSON.stringify(nextSlots) !== JSON.stringify(root.addonSlots))
+      root.addonSlots = nextSlots
+  }
+
+  function addonById(addonId) {
+    for (var i = 0; i < root.addonsInstalled.length; i++)
+      if (root.addonsInstalled[i].id === addonId) return root.addonsInstalled[i]
+    return null
+  }
+
+  function addonMatchesKind(slot, kind) {
+    var kinds = (slot && slot.deviceKinds) || []
+    return kinds.length === 0 || kinds.indexOf(kind) >= 0
+  }
+
+  function openAddonUrl(url) {
+    if (/^https:\/\/[^\s]+$/.test(String(url || "")))
+      Util.execArgv(["xdg-open", String(url)])
+  }
+
+  Process {
+    id: addonProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var r = JSON.parse(text)
+          if (r && r.ok === false) {
+            root.errorText = String(r.error || "error").slice(0, 200)
+          } else {
+            if (r && r.addons) root.applyAddonsPayload(r.addons)
+            root.errorText = ""
+          }
+        } catch (e) {
+          root.errorText = strings.t("error.backend")
+        }
+      }
+    }
+    onExited: {
+      if (root.addonQueue.length > 0) Qt.callLater(root.pumpAddon)
+      else Qt.callLater(root.refresh)
+    }
+  }
+
+  function pumpAddon() {
+    if (addonProc.running || addonQueue.length === 0) return
+    var nextArgs = addonQueue[0]
+    addonQueue = addonQueue.slice(1)
+    addonProc.command = [root.backend, "addons"].concat(nextArgs)
+    addonProc.running = true
+  }
+
+  function runAddonCli(args) {
+    addonQueue = addonQueue.concat([args])
+    pumpAddon()
+  }
+
+  function runAddonAction(addonId, args) {
+    runAddonCli(["run", addonId].concat(args))
   }
 
   function solaarAction(cmd) {
@@ -398,7 +480,7 @@ BarWidget {
 
   onPopupOpenChanged: {
     if (popupOpen) { dragging = false; editingCount = 0; skippedRefreshes = 0; actionErrorActive = false; errorText = ""; refresh() }
-    else cancelResetConfirm()
+    else { addonsView = false; cancelResetConfirm() }
   }
 
   // omarchy-shell jmdco.indrop toggle | open | close
@@ -1430,6 +1512,31 @@ BarWidget {
       }
     }
 
+    // Optional enabled add-ons matching this device's kind (dynamically loaded).
+    Repeater {
+      model: root.addonSlots
+      delegate: Loader {
+        id: addonLoader
+        required property var modelData
+        readonly property string addonId: modelData ? modelData.id : ""
+        readonly property bool applies: card.open && !!modelData && root.addonMatchesKind(modelData, card.dev.kind)
+        width: parent ? parent.width : 0
+        visible: applies && status === Loader.Ready
+        active: applies && !!modelData.cardQmlPath
+        source: active ? ("file://" + modelData.cardQmlPath) : ""
+        onLoaded: {
+          if (!item) return
+          item.dev = Qt.binding(function() { return card.dev })
+          item.addon = Qt.binding(function() { return root.addonById(addonLoader.addonId) || ({}) })
+          item.addonStatus = Qt.binding(function() {
+            var a = root.addonById(addonLoader.addonId)
+            return (a && a.status) || ({})
+          })
+          item.runAction = function(args) { root.runAddonAction(addonLoader.addonId, args) }
+        }
+      }
+    }
+
     Dim {
       width: parent.width
       visible: card.open && card.dev.kind !== "touchpad" && !!card.dev.caps && (card.dev.caps.buttonCount > 3 || card.dev.caps.keyboardInterface)
@@ -1509,25 +1616,44 @@ BarWidget {
 
         Item {
           width: parent.width
-          implicitHeight: titleText.implicitHeight
+          implicitHeight: Math.max(titleText.implicitHeight, headerRight.implicitHeight)
           Label {
             id: titleText
             text: strings.t("title")
             font.bold: true
             font.pixelSize: Style.font.subtitle
             anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
           }
-          Dim {
+          Row {
+            id: headerRight
             anchors.right: parent.right
-            anchors.verticalCenter: titleText.verticalCenter
-            text: strings.t("subtitle")
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+            Dim {
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t(root.addonsView ? "addons.title" : "subtitle")
+            }
+            Button {
+              id: addonsButton
+              iconText: "\u{F0431}"
+              iconSize: Style.font.caption
+              selected: root.addonsView
+              bordered: true
+              foreground: Commons.Color.foreground
+              background: Commons.Color.background
+              accent: Commons.Color.accent
+              fontSize: Style.font.caption
+              ClampedToolTip { host: addonsButton; tipText: strings.t(root.addonsView ? "addons.backTooltip" : "addons.tooltip") }
+              onClicked: root.addonsView = !root.addonsView
+            }
           }
         }
 
         Column {
           width: parent.width
           spacing: Style.space(6)
-          visible: root.loaded && !root.persisting
+          visible: !root.addonsView && root.loaded && !root.persisting
           Dim { width: parent.width; text: strings.t("persist.missing") }
           Button {
             text: strings.t("persist.enable")
@@ -1541,7 +1667,7 @@ BarWidget {
         Column {
           width: parent.width
           spacing: Style.space(6)
-          visible: root.loaded && root.logitech && !root.solaarInstalled && !root.solaarDismissed
+          visible: !root.addonsView && root.loaded && root.logitech && !root.solaarInstalled && !root.solaarDismissed
           Label { width: parent.width; text: strings.t("solaar.title"); font.bold: true }
           Dim { width: parent.width; text: strings.t("solaar.why") }
           Row {
@@ -1569,11 +1695,183 @@ BarWidget {
           color: Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.popups.text
         }
 
-        Dim {
+        // Split Add-ons management panel: Installed (top) + Available (bottom).
+        Column {
           width: parent.width
-          visible: !root.loaded
-          text: strings.t("loading")
+          spacing: Style.space(10)
+          visible: root.addonsView
+
+          SectionBox {
+            Label {
+              width: parent.width
+              text: strings.t("addons.installed")
+              font.bold: true
+            }
+            Dim {
+              width: parent.width
+              visible: root.addonsInstalled.length === 0
+              text: strings.t("addons.installedEmpty")
+            }
+            Repeater {
+              model: root.addonsInstalled
+              delegate: Column {
+                required property var modelData
+                width: parent ? parent.width : 0
+                spacing: Style.space(4)
+
+                Item {
+                  width: parent.width
+                  implicitHeight: Math.max(checkBox.implicitHeight, instMeta.implicitHeight, uninstallBtn.implicitHeight)
+
+                  Item {
+                    id: checkBox
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: Style.space(22)
+                    implicitHeight: Style.space(22)
+                    BorderSurface {
+                      anchors.centerIn: parent
+                      width: Style.space(18)
+                      height: Style.space(18)
+                      radius: Math.min(Style.cornerRadius, 4)
+                      color: modelData.enabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
+                      borderSpec: modelData.enabled
+                        ? Border.flat(Commons.Color.accent, 1)
+                        : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
+                      Text {
+                        anchors.centerIn: parent
+                        visible: !!modelData.enabled
+                        text: "\u{F012C}"
+                        color: Commons.Color.background
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                      }
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id])
+                    }
+                  }
+
+                  Column {
+                    id: instMeta
+                    anchors.left: checkBox.right
+                    anchors.leftMargin: Style.space(8)
+                    anchors.right: uninstallBtn.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(1)
+                    Label {
+                      width: parent.width
+                      text: modelData.name || modelData.id
+                      font.bold: true
+                      elide: Text.ElideRight
+                    }
+                    Dim {
+                      width: parent.width
+                      visible: !!(modelData.version || modelData.author)
+                      text: strings.t("addons.byAuthor").arg(modelData.version || "0.1.0").arg(modelData.author || "unknown")
+                    }
+                  }
+
+                  Button {
+                    id: uninstallBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("addons.uninstall")
+                    foreground: Commons.Color.urgent
+                    bordered: true
+                    fontSize: Style.font.caption
+                    onClicked: root.runAddonCli(["uninstall", modelData.id])
+                  }
+                }
+
+                Dim {
+                  width: parent.width
+                  visible: !!modelData.description
+                  text: modelData.description || ""
+                }
+              }
+            }
+          }
+
+          SectionBox {
+            Label {
+              width: parent.width
+              text: strings.t("addons.available")
+              font.bold: true
+            }
+            Dim {
+              width: parent.width
+              visible: root.addonsAvailable.length === 0
+              text: strings.t("addons.availableEmpty")
+            }
+            Repeater {
+              model: root.addonsAvailable
+              delegate: Column {
+                required property var modelData
+                width: parent ? parent.width : 0
+                spacing: Style.space(6)
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(1)
+                  Label {
+                    width: parent.width
+                    text: modelData.name || modelData.id
+                    font.bold: true
+                  }
+                  Dim {
+                    width: parent.width
+                    visible: !!(modelData.version || modelData.author)
+                    text: strings.t("addons.byAuthor").arg(modelData.version || "0.1.0").arg(modelData.author || "unknown")
+                  }
+                }
+
+                Dim {
+                  width: parent.width
+                  visible: !!modelData.description
+                  text: modelData.description || ""
+                }
+
+                Row {
+                  spacing: Style.space(6)
+                  Button {
+                    visible: !!modelData.url
+                    text: strings.t("addons.learnMore")
+                    fontSize: Style.font.caption
+                    onClicked: root.openAddonUrl(modelData.url)
+                  }
+                  Button {
+                    text: strings.t("addons.install")
+                    bordered: true
+                    fontSize: Style.font.caption
+                    onClicked: root.runAddonCli(["install", modelData.id])
+                  }
+                }
+              }
+            }
+          }
+
+          Button {
+            text: strings.t("addons.back")
+            fontSize: Style.font.caption
+            onClicked: root.addonsView = false
+          }
         }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(10)
+          visible: !root.addonsView
+
+          Dim {
+            width: parent.width
+            visible: !root.loaded
+            text: strings.t("loading")
+          }
 
         Dim {
           width: parent.width
@@ -1631,13 +1929,14 @@ BarWidget {
           onClicked: root.setKeyboardPointers(!root.showKeyboardPointers)
         }
 
-        Button {
-          id: reportButton
-          visible: root.loaded
-          text: strings.t("report.link")
-          fontSize: Style.font.caption
-          onClicked: root.reportIssue()
-          ClampedToolTip { host: reportButton; tipText: strings.t("report.tooltip") }
+          Button {
+            id: reportButton
+            visible: root.loaded
+            text: strings.t("report.link")
+            fontSize: Style.font.caption
+            onClicked: root.reportIssue()
+            ClampedToolTip { host: reportButton; tipText: strings.t("report.tooltip") }
+          }
         }
       }
     }

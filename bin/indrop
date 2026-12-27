@@ -12,6 +12,11 @@ Commands (all print one JSON object on stdout):
   indrop install-hypr              Copy the loader into ~/.config/hypr and require it from hyprland.lua (backs up first)
   indrop report                    Versions, anonymized device list and settings, recent log: JSON for a bug report
   indrop report --url              Print a ready-to-open GitHub issue URL with that info filled in (nothing is sent)
+  indrop addons list               Installed and available add-ons
+  indrop addons install <id>       Install an add-on from the catalog
+  indrop addons uninstall <id>     Uninstall an installed add-on
+  indrop addons enable|disable <id> Enable or disable an installed add-on
+  indrop addons run <id> <args...> Run an installed add-on's backend command
 
 Device names come from USB/Bluetooth descriptors. They are treated as data:
 they are never interpolated into shell commands, and are escaped as Lua strings
@@ -42,7 +47,13 @@ LOADER_DEST = os.path.join(HYPR_DIR, "indrop.lua")
 HYPRLAND_LUA = os.path.join(HYPR_DIR, "hyprland.lua")
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOADER_SRC = os.path.join(PLUGIN_DIR, "hypr", "indrop.lua")
-STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "indrop")
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+STATE_DIR = os.path.join(STATE_HOME, "indrop")
+ADDONS_DIR = os.path.join(DATA_HOME, "indrop", "addons")
+ADDONS_CONFIG = os.path.join(CONFIG_HOME, "indrop", "addons.json")
+ADDONS_CATALOG = os.path.join(PLUGIN_DIR, "addons", "catalog.json")
+ADDON_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOG_FILE = os.path.join(STATE_DIR, "indrop.log")
 LOG_MAX = 256 * 1024
@@ -999,6 +1010,318 @@ def reload_hyprland(cmd_name):
     return errs.strip()
 
 
+# ---- Optional add-ons ----------------------------------------------------
+
+def validate_addon_id(addon_id):
+    if not isinstance(addon_id, str) or not ADDON_ID_RE.match(addon_id):
+        raise ValueError(f"invalid add-on id: {addon_id!r}")
+    return addon_id
+
+
+def safe_relpath(base_dir, rel_path):
+    """Resolve a relative path strictly inside base_dir, rejecting traversal."""
+    if not isinstance(rel_path, str) or not rel_path.strip() or chr(0) in rel_path:
+        raise ValueError(f"invalid relative path: {rel_path!r}")
+    if os.path.isabs(rel_path):
+        raise ValueError(f"absolute path not allowed: {rel_path!r}")
+    parts = rel_path.replace(chr(92), "/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"path traversal not allowed: {rel_path!r}")
+    base_real = os.path.realpath(base_dir)
+    full = os.path.realpath(os.path.join(base_real, *parts))
+    if not full.startswith(base_real + os.sep):
+        raise ValueError(f"path escapes base directory: {rel_path!r}")
+    return full
+
+
+def addon_install_dir(addon_id):
+    validate_addon_id(addon_id)
+    return safe_relpath(ADDONS_DIR, addon_id)
+
+
+def load_addons_config():
+    try:
+        with open(ADDONS_CONFIG, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            en = raw.get("enabled")
+            if isinstance(en, dict):
+                return {"enabled": {str(k): bool(v) for k, v in en.items() if ADDON_ID_RE.match(str(k))}}
+    except (OSError, ValueError):
+        pass
+    return {"enabled": {}}
+
+
+def save_addons_config(cfg):
+    atomic_write(ADDONS_CONFIG, json.dumps(cfg, indent=2) + chr(10))
+
+
+def load_catalog():
+    try:
+        with open(ADDONS_CATALOG, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return []
+    entries = raw.get("addons") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    out = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        aid = item.get("id")
+        if not isinstance(aid, str) or not ADDON_ID_RE.match(aid):
+            continue
+        out.append({
+            "id": aid,
+            "name": str(item.get("name") or aid),
+            "version": str(item.get("version") or ""),
+            "author": str(item.get("author") or ""),
+            "description": str(item.get("description") or ""),
+            "url": str(item.get("url") or ""),
+            "deviceKinds": [str(k) for k in (item.get("deviceKinds") or []) if isinstance(k, str)],
+            "source": str(item.get("source") or ""),
+        })
+    return out
+
+
+def _read_addon_manifest(addon_dir, expected_id=None):
+    manifest_path = os.path.join(addon_dir, "addon.json")
+    with open(manifest_path, encoding="utf-8") as f:
+        m = json.load(f)
+    if not isinstance(m, dict):
+        raise ValueError("addon.json must be a JSON object")
+    aid = validate_addon_id(m.get("id"))
+    if expected_id is not None and aid != expected_id:
+        raise ValueError(f"addon.json id {aid!r} does not match directory {expected_id!r}")
+    return m
+
+
+def _read_cached_status(manifest):
+    """Read an add-on's cached status JSON from XDG_STATE_HOME without spawning processes."""
+    status_rel = manifest.get("statusFile")
+    if not status_rel:
+        return {}
+    try:
+        status_path = safe_relpath(STATE_HOME, status_rel)
+        with open(status_path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_installed_addons():
+    if not os.path.isdir(ADDONS_DIR):
+        return []
+    cfg = load_addons_config()
+    enabled_map = cfg.get("enabled", {})
+    installed = []
+    try:
+        entries = sorted(os.listdir(ADDONS_DIR))
+    except OSError:
+        return []
+    for name in entries:
+        if not ADDON_ID_RE.match(name):
+            continue
+        try:
+            adir = addon_install_dir(name)
+            if not os.path.isdir(adir):
+                continue
+            m = _read_addon_manifest(adir, expected_id=name)
+        except (OSError, ValueError):
+            continue
+        card_qml_path = ""
+        if m.get("cardQml"):
+            try:
+                cand = safe_relpath(adir, m["cardQml"])
+                if os.path.isfile(cand):
+                    card_qml_path = cand
+            except ValueError:
+                pass
+        backend_path = ""
+        if m.get("backend"):
+            try:
+                cand = safe_relpath(adir, m["backend"])
+                if os.path.isfile(cand):
+                    backend_path = cand
+            except ValueError:
+                pass
+        installed.append({
+            "id": name,
+            "name": str(m.get("name") or name),
+            "version": str(m.get("version") or ""),
+            "author": str(m.get("author") or ""),
+            "description": str(m.get("description") or ""),
+            "url": str(m.get("url") or ""),
+            "deviceKinds": [str(k) for k in (m.get("deviceKinds") or []) if isinstance(k, str)],
+            "enabled": bool(enabled_map.get(name, False)),
+            "cardQmlPath": card_qml_path,
+            "backendPath": backend_path,
+            "status": _read_cached_status(m),
+        })
+    return installed
+
+
+def build_addons_payload():
+    installed = load_installed_addons()
+    installed_ids = {a["id"] for a in installed}
+    available = [
+        {k: v for k, v in item.items() if k != "source"}
+        for item in load_catalog()
+        if item["id"] not in installed_ids
+    ]
+    return {"installed": installed, "available": available}
+
+
+def _run_addon_backend(addon_dir, manifest, args):
+    backend_rel = manifest.get("backend")
+    if not backend_rel:
+        raise RuntimeError("add-on defines no backend executable")
+    backend_path = safe_relpath(addon_dir, backend_rel)
+    if not os.path.isfile(backend_path):
+        raise RuntimeError("add-on backend is missing")
+    env = dict(os.environ, INDROP_BIN=os.path.realpath(__file__))
+    cmd = [sys.executable, backend_path] + [str(a) for a in args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"add-on backend failed: {e}")
+    parsed = None
+    out = (p.stdout or "").strip()
+    if out:
+        try:
+            parsed = json.loads(out)
+        except ValueError:
+            parsed = None
+    if p.returncode != 0:
+        err = (parsed.get("error") if isinstance(parsed, dict) else None) or (p.stderr or "").strip() or out or f"exit {p.returncode}"
+        raise RuntimeError(str(err)[:300])
+    return parsed if parsed is not None else {"ok": True, "stdout": out}
+
+
+def cmd_addons_list():
+    return {"ok": True, "addons": build_addons_payload()}
+
+
+def cmd_addons_install(addon_id):
+    validate_addon_id(addon_id)
+    dest = addon_install_dir(addon_id)
+    if os.path.isdir(dest) and os.path.isfile(os.path.join(dest, "addon.json")):
+        return {"ok": True, "id": addon_id, "alreadyInstalled": True, "addons": build_addons_payload()}
+    entry = next((c for c in load_catalog() if c["id"] == addon_id), None)
+    if not entry:
+        raise ValueError(f"unknown add-on: {addon_id}")
+    source_rel = entry.get("source") or ""
+    src_dir = safe_relpath(PLUGIN_DIR, source_rel)
+    if not os.path.isdir(src_dir) or not os.path.isfile(os.path.join(src_dir, "addon.json")):
+        raise RuntimeError(f"add-on source is missing: {addon_id}")
+    manifest = _read_addon_manifest(src_dir, expected_id=addon_id)
+    os.makedirs(ADDONS_DIR, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f".{addon_id}.", dir=ADDONS_DIR)
+    stage = os.path.join(tmp_dir, addon_id)
+    try:
+        shutil.copytree(src_dir, stage)
+        if manifest.get("backend"):
+            bpath = safe_relpath(stage, manifest["backend"])
+            if os.path.isfile(bpath):
+                os.chmod(bpath, 0o755)
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.replace(stage, dest)
+    finally:
+        if os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    with file_lock(ADDONS_CONFIG):
+        cfg = load_addons_config()
+        cfg["enabled"][addon_id] = False
+        save_addons_config(cfg)
+    return {"ok": True, "id": addon_id, "addons": build_addons_payload()}
+
+
+def cmd_addons_enable(addon_id):
+    validate_addon_id(addon_id)
+    adir = addon_install_dir(addon_id)
+    if not os.path.isdir(adir):
+        raise ValueError(f"add-on is not installed: {addon_id}")
+    manifest = _read_addon_manifest(adir, expected_id=addon_id)
+    with file_lock(ADDONS_CONFIG):
+        cfg = load_addons_config()
+        cfg["enabled"][addon_id] = True
+        save_addons_config(cfg)
+    hook_res = None
+    lifecycle = manifest.get("lifecycle") if isinstance(manifest.get("lifecycle"), dict) else {}
+    hook_args = lifecycle.get("enable")
+    if isinstance(hook_args, list) and hook_args:
+        try:
+            hook_res = _run_addon_backend(adir, manifest, hook_args)
+        except Exception:
+            with file_lock(ADDONS_CONFIG):
+                cfg = load_addons_config()
+                cfg["enabled"][addon_id] = False
+                save_addons_config(cfg)
+            raise
+    return {"ok": True, "id": addon_id, "enabled": True, "result": hook_res, "addons": build_addons_payload()}
+
+
+def cmd_addons_disable(addon_id):
+    validate_addon_id(addon_id)
+    adir = addon_install_dir(addon_id)
+    if not os.path.isdir(adir):
+        raise ValueError(f"add-on is not installed: {addon_id}")
+    manifest = _read_addon_manifest(adir, expected_id=addon_id)
+    hook_res = None
+    lifecycle = manifest.get("lifecycle") if isinstance(manifest.get("lifecycle"), dict) else {}
+    hook_args = lifecycle.get("disable")
+    if isinstance(hook_args, list) and hook_args:
+        hook_res = _run_addon_backend(adir, manifest, hook_args)
+    with file_lock(ADDONS_CONFIG):
+        cfg = load_addons_config()
+        cfg["enabled"][addon_id] = False
+        save_addons_config(cfg)
+    return {"ok": True, "id": addon_id, "enabled": False, "result": hook_res, "addons": build_addons_payload()}
+
+
+def cmd_addons_uninstall(addon_id):
+    validate_addon_id(addon_id)
+    adir = addon_install_dir(addon_id)
+    if not os.path.isdir(adir):
+        raise ValueError(f"add-on is not installed: {addon_id}")
+    try:
+        manifest = _read_addon_manifest(adir, expected_id=addon_id)
+    except (OSError, ValueError):
+        manifest = {}
+    lifecycle = manifest.get("lifecycle") if isinstance(manifest.get("lifecycle"), dict) else {}
+    hook_args = lifecycle.get("uninstall")
+    if isinstance(hook_args, list) and hook_args and manifest.get("backend"):
+        try:
+            _run_addon_backend(adir, manifest, hook_args)
+        except Exception as e:
+            log("addons", f"uninstall hook for {addon_id} failed: {e}")
+    with file_lock(ADDONS_CONFIG):
+        cfg = load_addons_config()
+        cfg["enabled"].pop(addon_id, None)
+        save_addons_config(cfg)
+    base_real = os.path.realpath(ADDONS_DIR)
+    dest_real = os.path.realpath(adir)
+    if not dest_real.startswith(base_real + os.sep):
+        raise ValueError("refusing to remove path outside addons directory")
+    shutil.rmtree(dest_real)
+    return {"ok": True, "id": addon_id, "addons": build_addons_payload()}
+
+
+def cmd_addons_run(addon_id, args):
+    validate_addon_id(addon_id)
+    if not args:
+        raise ValueError("missing add-on command arguments")
+    adir = addon_install_dir(addon_id)
+    if not os.path.isdir(adir):
+        raise ValueError(f"add-on is not installed: {addon_id}")
+    manifest = _read_addon_manifest(adir, expected_id=addon_id)
+    res = _run_addon_backend(adir, manifest, args)
+    return {"ok": True, "id": addon_id, "result": res, "addons": build_addons_payload()}
+
+
 def cmd_list():
     devices, hypr_ok = build_devices()
     sync_links(update_links(devices))
@@ -1007,7 +1330,8 @@ def cmd_list():
             "logitech": any(d["logitech"] for d in devices),
             "solaar": bool(shutil.which("solaar")),
             "solaarPromptDismissed": bool(load_state().get("solaarPromptDismissed")),
-            "showKeyboardPointers": bool(load_state().get("showKeyboardPointers"))}
+            "showKeyboardPointers": bool(load_state().get("showKeyboardPointers")),
+            "addons": build_addons_payload()}
 
 
 def cmd_set(devid, key, raw):
@@ -1241,6 +1565,24 @@ def main(argv):
             if args:
                 print(res["url"])
                 return 0
+        elif cmd == "addons" and args:
+            sub, rest = args[0], args[1:]
+            if sub == "list" and not rest:
+                res = cmd_addons_list()
+            elif sub == "install" and len(rest) == 1:
+                res = cmd_addons_install(rest[0])
+            elif sub == "uninstall" and len(rest) == 1:
+                res = cmd_addons_uninstall(rest[0])
+            elif sub == "enable" and len(rest) == 1:
+                res = cmd_addons_enable(rest[0])
+            elif sub == "disable" and len(rest) == 1:
+                res = cmd_addons_disable(rest[0])
+            elif sub == "run" and len(rest) >= 2:
+                res = cmd_addons_run(rest[0], rest[1:])
+            else:
+                log(cmd, "unknown addons subcommand")
+                print(__doc__)
+                return 2
         else:
             log(cmd, "unknown command or wrong arguments")
             print(__doc__)
