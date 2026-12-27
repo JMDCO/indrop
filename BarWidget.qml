@@ -1880,6 +1880,7 @@ BarWidget {
               text: strings.t("addons.clearCache").arg(root.formatCacheBytes(root.addonsCache ? root.addonsCache.bytes : 0))
               fontSize: Style.font.caption
               onClicked: root.runAddonCli(["clear-cache"])
+              ClampedToolTip { host: clearCacheBtn; tipText: strings.t("addons.clearCacheTooltip") }
             }
           }
         }

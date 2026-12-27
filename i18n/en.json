@@ -98,6 +98,7 @@
   "addons.byAuthor": "v%1 · by %2",
   "addons.open": "Open",
   "addons.recommended": "Recommended for your device",
-  "addons.clearCache": "Clean up cache (%1)",
-  "addons.byAuthorOnly": "by %1"
+  "addons.clearCache": "Clear Installer Cache (%1)",
+  "addons.byAuthorOnly": "by %1",
+  "addons.clearCacheTooltip": "Deletes saved add-on installer files. Installed add-ons stay intact; reinstalling later will re-download them."
 }
