@@ -112,7 +112,8 @@ class TestAddonsSystem(unittest.TestCase):
             mode = stat.S_IMODE(os.stat(inst["backendPath"]).st_mode)
             self.assertTrue(mode & stat.S_IXUSR)
 
-            res_un = mod.cmd_addons_uninstall("trackpad-autotune")
+            with mock.patch.object(mod, "_run_addon_backend", return_value={"ok": True}):
+                res_un = mod.cmd_addons_uninstall("trackpad-autotune")
             self.assertTrue(res_un["ok"])
             self.assertEqual(res_un["addons"]["installed"], [])
             self.assertIn("trackpad-autotune", [a["id"] for a in res_un["addons"]["available"]])
@@ -210,6 +211,7 @@ class TestAddonsSystem(unittest.TestCase):
         self.assertIn("Revoke access", qml)
         self.assertIn("Grant touchpad access", qml)
         self.assertIn("Auto-update settings", qml)
+        self.assertIn("component Label:", qml)
 
     def test_barwidget_addons_i18n_keys_present(self):
         qml = Path(QML_WIDGET).read_text(encoding="utf-8")

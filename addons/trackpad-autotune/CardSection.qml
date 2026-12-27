@@ -34,6 +34,14 @@ BorderSurface {
   color: Util.alpha(Commons.Color.foreground, 0.04)
   borderSpec: Border.flat(Util.alpha(Commons.Color.foreground, 0.14), 1)
 
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+  }
+
   component HintText: Text {
     textFormat: Text.PlainText
     color: Qt.darker(Commons.Color.popups.text, 1.5)
