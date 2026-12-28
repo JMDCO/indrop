@@ -667,6 +667,11 @@ BarWidget {
     signal toggled()
     width: parent ? parent.width : 0
     implicitHeight: Math.max(swLabel.implicitHeight, swTrack.implicitHeight)
+    activeFocusOnTab: visible
+    onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(sw)
+    Keys.onReturnPressed: function(e) { e.accepted = true; sw.toggled() }
+    Keys.onEnterPressed: function(e) { e.accepted = true; sw.toggled() }
+    Keys.onSpacePressed: function(e) { e.accepted = true; sw.toggled() }
     Label {
       id: swLabel
       text: sw.label
@@ -693,10 +698,10 @@ BarWidget {
 
       BorderSurface {
         anchors.fill: parent
-        visible: swMouse.containsMouse
+        visible: swMouse.containsMouse || sw.activeFocus
         color: "transparent"
         radius: Style.cornerRadius
-        borderSpec: Border.controlSpec("hover-cursor", Commons.Color.foreground, Commons.Color.accent)
+        borderSpec: Border.controlSpec(sw.activeFocus ? "focus" : "hover-cursor", Commons.Color.foreground, Commons.Color.accent)
       }
 
       BorderSurface {
@@ -778,12 +783,20 @@ BarWidget {
   
     readonly property real range: Math.max(0.0001, maximum - minimum)
     readonly property real progress: Math.max(0, Math.min(1, (liveValue - minimum) / range))
-    readonly property bool _hot: mouseArea.containsMouse || root.dragging
+    readonly property bool _hot: mouseArea.containsMouse || root.dragging || root.activeFocus
     // In a mirrored (right-to-left) layout the anchored fill already starts at
     // the right; the knob, ticks, and pointer are placed by x, so they flip here.
     readonly property bool mirrored: LayoutMirroring.enabled
     function trackX(fraction) {
       return track.x + track.width * (root.mirrored ? 1 - fraction : fraction)
+    }
+
+    BorderSurface {
+      anchors.fill: parent
+      visible: root.activeFocus
+      color: "transparent"
+      radius: Style.cornerRadius
+      borderSpec: Border.controlSpec("focus", Commons.Color.foreground, Commons.Color.accent)
     }
   
     Rectangle {
@@ -1071,9 +1084,10 @@ BarWidget {
       if (root.activeEditor === sr) root.activeEditor = null
       editField.selectOnRelease = false
       editField.deselect()
-      if (editField.focus || editField.activeFocus) {
+      var hadFocus = editField.activeFocus
+      if (editField.focus || hadFocus) {
         editField.focus = false
-        if (root.popupOpen && !root.activeEditor) panelFlick.forceActiveFocus()
+        if (hadFocus && root.popupOpen && !root.activeEditor) panelFlick.forceActiveFocus()
       }
     }
 
@@ -1187,6 +1201,30 @@ BarWidget {
       if (!slider.dragging && !sr.editing && !sr.wheelPending) displayNum = value
     }
 
+    function stepByKey(deltaSteps, fine) {
+      var shown
+      if (sr.snapEnabled && !fine) {
+        shown = sr.quarterWheel(sr.displayNum, deltaSteps)
+      } else if (fine) {
+        shown = sr.snap(sr.displayNum + deltaSteps * 0.01)
+      } else {
+        var base = sr.toSlider(sr.displayNum)
+        var next = Math.max(slider.minimum, Math.min(slider.maximum, base + deltaSteps * slider.step))
+        shown = sr.snap(sr.fromSlider(next))
+      }
+      applyKeyValue(shown)
+    }
+
+    function applyKeyValue(shown) {
+      shown = sr.snap(shown)
+      sr.animateDisplay = false
+      sr.displayNum = shown
+      slider.liveValue = sr.toSlider(shown)
+      if (!sr.wheelPending) sr.wheelDeviceId = sr.deviceKey
+      sr.wheelPending = true
+      wheelApply.restart()
+    }
+
     Behavior on displayNum {
       enabled: sr.animateDisplay
       NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic }
@@ -1208,6 +1246,11 @@ BarWidget {
       Item {
         id: snapToggle
         visible: sr.snapKey !== "" && sr.deviceKey !== ""
+        activeFocusOnTab: visible
+        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(snapToggle)
+        Keys.onReturnPressed: function(e) { e.accepted = true; sr.toggleSnap() }
+        Keys.onEnterPressed: function(e) { e.accepted = true; sr.toggleSnap() }
+        Keys.onSpacePressed: function(e) { e.accepted = true; sr.toggleSnap() }
         anchors.right: valueBox.left
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
@@ -1222,9 +1265,11 @@ BarWidget {
           height: Style.space(14)
           radius: Math.min(Style.cornerRadius, 4)
           color: sr.snapEnabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
-          borderSpec: sr.snapEnabled
-            ? Border.flat(Commons.Color.accent, 1)
-            : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
+          borderSpec: snapToggle.activeFocus
+            ? Border.controlSpec("focus", Commons.Color.foreground, Commons.Color.accent)
+            : (sr.snapEnabled
+              ? Border.flat(Commons.Color.accent, 1)
+              : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1))
           Text {
             anchors.centerIn: parent
             visible: sr.snapEnabled
@@ -1280,6 +1325,7 @@ BarWidget {
         // Same idea as Omarchy's inline editors: the TextField owns the click.
         TextField {
           id: editField
+          activeFocusOnTab: false
           readonly property bool showDefault: sr.atDefault && !sr.editing
           readOnly: !sr.editing
           selectByMouse: sr.editing
@@ -1340,6 +1386,30 @@ BarWidget {
         id: slider
         width: parent.width
         bar: root.bar
+        activeFocusOnTab: sr.visible
+        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(sr)
+        Keys.onPressed: function(event) {
+          var fine = !!(event.modifiers & Qt.ShiftModifier)
+          if (event.key === Qt.Key_Left || event.key === Qt.Key_H) {
+            event.accepted = true
+            sr.stepByKey(-1, fine)
+          } else if (event.key === Qt.Key_Right || event.key === Qt.Key_L) {
+            event.accepted = true
+            sr.stepByKey(1, fine)
+          } else if (event.key === Qt.Key_Home) {
+            event.accepted = true
+            sr.applyKeyValue(sr.minimum)
+          } else if (event.key === Qt.Key_End) {
+            event.accepted = true
+            sr.applyKeyValue(sr.maximum)
+          } else if ((event.key === Qt.Key_0 || event.key === Qt.Key_Backspace) && sr.originInRange) {
+            event.accepted = true
+            sr.applyKeyValue(sr.origin)
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+            event.accepted = true
+            sr.beginEdit()
+          }
+        }
         value: sr.toSlider(sr.value)
         minimum: sr.toSlider(sr.minimum)
         maximum: sr.toSlider(sr.maximum)
@@ -1525,7 +1595,8 @@ BarWidget {
       value: cr.value
       fontSize: Style.font.caption
       spacing: Style.space(4)
-      focusable: false
+      focusable: true
+      onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(cr)
       onChanged: function(v) { cr.picked(v) }
     }
   }
@@ -1866,10 +1937,16 @@ BarWidget {
     }
 
     Button {
+      id: resetArmButton
       visible: card.open && (card.dev.overridden || []).length > 0 && root.resetConfirmId !== card.dev.id
+      focusable: true
+      onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(resetArmButton)
       text: strings.t("action.reset")
       fontSize: Style.font.caption
-      onClicked: root.armResetConfirm(card.dev.id)
+      onClicked: {
+        root.armResetConfirm(card.dev.id)
+        Qt.callLater(function() { if (resetCancelButton.visible) resetCancelButton.forceActiveFocus() })
+      }
     }
 
     // First click only asks; Yes runs the reset, Cancel or 5 s of no answer
@@ -1883,6 +1960,8 @@ BarWidget {
       }
       Button {
         id: resetYesButton
+        focusable: true
+        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(resetYesButton)
         text: strings.t("reset.yes")
         // Destructive look: the kit's "urgent" color, as ConfirmDialog uses it.
         foreground: Commons.Color.urgent
@@ -1895,6 +1974,9 @@ BarWidget {
         }
       }
       Button {
+        id: resetCancelButton
+        focusable: true
+        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(resetCancelButton)
         text: strings.t("reset.cancel")
         fontSize: Style.font.caption
         onClicked: root.cancelResetConfirm()
@@ -1924,6 +2006,14 @@ BarWidget {
       clip: true
       boundsBehavior: Flickable.StopAtBounds
       interactive: !root.dragging && !root.editing
+      function ensureVisible(item) {
+        if (!item || contentHeight <= height) return
+        var pos = item.mapToItem(column, 0, 0)
+        var pad = Style.space(12)
+        if (pos.y - pad < contentY) contentY = Math.max(0, pos.y - pad)
+        else if (pos.y + item.height + pad > contentY + height)
+          contentY = Math.min(contentHeight - height, pos.y + item.height + pad - height)
+      }
       Keys.onEscapePressed: function(event) {
         event.accepted = true
         if (root.resetConfirmId !== "") root.cancelResetConfirm()
@@ -1978,6 +2068,7 @@ BarWidget {
             spacing: Style.space(6)
             Button {
               id: addonsButton
+              focusable: true
               iconText: "\u{F0431}"
               iconSize: Style.font.caption
               selected: root.addonsView
@@ -1998,6 +2089,9 @@ BarWidget {
           visible: !root.addonsView && root.loaded && !root.persisting
           Dim { width: parent.width; text: strings.t("persist.missing") }
           Button {
+            id: persistEnableBtn
+            focusable: true
+            onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(persistEnableBtn)
             text: strings.t("persist.enable")
             bordered: true
             fontSize: Style.font.caption
@@ -2011,6 +2105,9 @@ BarWidget {
           visible: !root.addonsView && root.loaded && root.persisting && root.loaderOutdated
           Dim { width: parent.width; text: strings.t("persist.outdated") }
           Button {
+            id: persistUpdateBtn
+            focusable: true
+            onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(persistUpdateBtn)
             text: strings.t("persist.update")
             bordered: true
             fontSize: Style.font.caption
@@ -2058,6 +2155,11 @@ BarWidget {
                     Item {
                       id: checkBox
                       visible: !isCompanion
+                      activeFocusOnTab: visible
+                      onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(checkBox)
+                      Keys.onReturnPressed: function(e) { e.accepted = true; root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id]) }
+                      Keys.onEnterPressed: function(e) { e.accepted = true; root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id]) }
+                      Keys.onSpacePressed: function(e) { e.accepted = true; root.runAddonCli([modelData.enabled ? "disable" : "enable", modelData.id]) }
                       anchors.left: parent.left
                       anchors.verticalCenter: parent.verticalCenter
                       implicitWidth: Style.space(22)
@@ -2068,9 +2170,11 @@ BarWidget {
                         height: Style.space(18)
                         radius: Math.min(Style.cornerRadius, 4)
                         color: modelData.enabled ? Commons.Color.accent : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent)
-                        borderSpec: modelData.enabled
-                          ? Border.flat(Commons.Color.accent, 1)
-                          : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1)
+                        borderSpec: checkBox.activeFocus
+                          ? Border.controlSpec("focus", Commons.Color.foreground, Commons.Color.accent)
+                          : (modelData.enabled
+                            ? Border.flat(Commons.Color.accent, 1)
+                            : Border.flat(Util.alpha(Commons.Color.foreground, 0.4), 1))
                         Text {
                           anchors.centerIn: parent
                           visible: !!modelData.enabled
@@ -2117,13 +2221,19 @@ BarWidget {
                       anchors.verticalCenter: parent.verticalCenter
                       spacing: Style.space(6)
                       Button {
+                        id: companionOpenBtn
                         visible: isCompanion
+                        focusable: true
+                        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(companionOpenBtn)
                         text: strings.t("addons.open")
                         bordered: true
                         fontSize: Style.font.caption
                         onClicked: root.runAddonCli(["open", modelData.id])
                       }
                       Button {
+                        id: addonUninstallBtn
+                        focusable: true
+                        onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(addonUninstallBtn)
                         text: strings.t("addons.uninstall")
                         foreground: Commons.Color.urgent
                         bordered: true
@@ -2195,12 +2305,18 @@ BarWidget {
                 Row {
                   spacing: Style.space(6)
                   Button {
+                    id: addonLearnMoreBtn
                     visible: !!modelData.url
+                    focusable: true
+                    onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(addonLearnMoreBtn)
                     text: strings.t("addons.learnMore")
                     fontSize: Style.font.caption
                     onClicked: root.openAddonUrl(modelData.url)
                   }
                   Button {
+                    id: addonInstallBtn
+                    focusable: true
+                    onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(addonInstallBtn)
                     text: strings.t("addons.install")
                     bordered: true
                     fontSize: Style.font.caption
@@ -2217,6 +2333,8 @@ BarWidget {
             implicitHeight: Math.max(backAddonsBtn.implicitHeight, clearCacheBtn.visible ? clearCacheBtn.implicitHeight : 0)
             Button {
               id: backAddonsBtn
+              focusable: true
+              onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(backAddonsBtn)
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
               text: strings.t("addons.back")
@@ -2225,6 +2343,8 @@ BarWidget {
             }
             Button {
               id: clearCacheBtn
+              focusable: true
+              onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(clearCacheBtn)
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               visible: !!(root.addonsCache && root.addonsCache.count > 0)
@@ -2264,6 +2384,8 @@ BarWidget {
               id: tabButton
               required property var modelData
               readonly property string selectedValue: root.currentDevice ? root.currentDevice.id : ""
+              focusable: true
+              onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(tabButton)
               text: modelData.label
               iconText: modelData.icon || ""
               iconSize: Style.font.caption  // keeps icon tabs the same height as text-only tabs
@@ -2288,6 +2410,8 @@ BarWidget {
         Button {
           id: kbToggleButton
           visible: root.loaded && root.keyboardPointers.length > 0
+          focusable: true
+          onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(kbToggleButton)
           text: strings.t(root.showKeyboardPointers ? "kbToggle.hide" : "kbToggle.show")
           ClampedToolTip { host: kbToggleButton; tipText: strings.t("kbToggle.tooltip") }
           fontSize: Style.font.caption
@@ -2297,6 +2421,8 @@ BarWidget {
           Button {
             id: reportButton
             visible: root.loaded
+            focusable: true
+            onActiveFocusChanged: if (activeFocus) panelFlick.ensureVisible(reportButton)
             text: strings.t("report.link")
             fontSize: Style.font.caption
             onClicked: root.reportIssue()
