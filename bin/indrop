@@ -1243,13 +1243,27 @@ def _safe_extract_tarball(tar_path, dest_dir):
                     symlink_paths.add(rel_key)
             validated.append((m, parts, rel_key, target, link_norm))
 
-        # Reject any member whose ancestor traverses a symlink or links to a symlink
-        # (blocks two-pass chained-symlink tar-slip attacks).
+        # Reject any member whose ancestor traverses a symlink or whose link target
+        # traverses or points to a symlink (walking raw segments before collapsing '..'
+        # so order-dependent chained-symlink escapes cannot slip past normpath).
         for m, parts, rel_key, target, link_norm in validated:
             for i in range(1, len(parts)):
                 if "/".join(parts[:i]) in symlink_paths:
                     raise ValueError(f"archive member traverses symlink: {m.name!r}")
             if link_norm is not None:
+                raw_link = (m.linkname or "").replace(chr(92), "/")
+                cur = list(parts[:-1]) if m.issym() else []
+                for seg in raw_link.split("/"):
+                    if seg in ("", "."):
+                        continue
+                    if seg == "..":
+                        if not cur:
+                            raise ValueError(f"link escapes target dir: {m.name!r} -> {m.linkname!r}")
+                        cur.pop()
+                    else:
+                        cur.append(seg)
+                        if "/".join(cur) in symlink_paths:
+                            raise ValueError(f"chained link not allowed in archive: {m.name!r}")
                 lparts = link_norm.split("/")
                 for i in range(1, len(lparts) + 1):
                     if "/".join(lparts[:i]) in symlink_paths:
@@ -1287,22 +1301,38 @@ def _safe_extract_tarball(tar_path, dest_dir):
             else:
                 links.append((m, target, link_norm))
 
-        # Pass 2b: extract validated links after regular files and re-verify on disk
-        for m, target, link_norm in links:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            if m.issym():
-                link = (m.linkname or "").replace(chr(92), "/")
-                resolved = os.path.realpath(os.path.join(os.path.dirname(target), link))
-                if not resolved.startswith(dest_prefix):
-                    raise ValueError(f"symlink escapes target dir: {m.name!r}")
-                os.symlink(link, target)
-            elif m.islnk():
-                link_src = os.path.normpath(os.path.join(dest_real, link_norm))
-                if not os.path.isfile(link_src) or os.path.islink(link_src):
-                    raise ValueError(f"hardlink target is not a regular file: {m.name!r}")
-                if not os.path.realpath(link_src).startswith(dest_prefix):
-                    raise ValueError(f"hardlink escapes target dir: {m.name!r}")
-                os.link(link_src, target)
+        # Pass 2b: extract validated links after regular files
+        created_symlinks = []
+        try:
+            for m, target, link_norm in links:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if m.issym():
+                    link = (m.linkname or "").replace(chr(92), "/")
+                    resolved = os.path.realpath(os.path.join(os.path.dirname(target), link))
+                    if not resolved.startswith(dest_prefix):
+                        raise ValueError(f"symlink escapes target dir: {m.name!r}")
+                    os.symlink(link, target)
+                    created_symlinks.append((m, target))
+                elif m.islnk():
+                    link_src = os.path.normpath(os.path.join(dest_real, link_norm))
+                    if not os.path.isfile(link_src) or os.path.islink(link_src):
+                        raise ValueError(f"hardlink target is not a regular file: {m.name!r}")
+                    if not os.path.realpath(link_src).startswith(dest_prefix):
+                        raise ValueError(f"hardlink escapes target dir: {m.name!r}")
+                    os.link(link_src, target)
+
+            # Pass 2c: final defense-in-depth re-validation after all symlinks exist on disk
+            for m, target in created_symlinks:
+                final_real = os.path.realpath(target)
+                if not final_real.startswith(dest_prefix) or os.path.islink(final_real):
+                    raise ValueError(f"symlink escapes target dir after extraction: {m.name!r}")
+        except Exception:
+            for _, target in created_symlinks:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+            raise
 
 
 def _addon_cache_stats():

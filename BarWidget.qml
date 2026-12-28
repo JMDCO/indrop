@@ -503,10 +503,10 @@ BarWidget {
 
   function runAddonCli(args) {
     var key = JSON.stringify(args)
-    if (addonProc.running && addonProc.activeKey === key) return
-    for (var i = 0; i < addonQueue.length; i++) {
-      if (JSON.stringify(addonQueue[i]) === key) return
-    }
+    var lastKey = addonQueue.length > 0
+      ? JSON.stringify(addonQueue[addonQueue.length - 1])
+      : (addonProc.running ? addonProc.activeKey : "")
+    if (key === lastKey) return
     addonQueue = addonQueue.concat([args])
     pumpAddon()
   }

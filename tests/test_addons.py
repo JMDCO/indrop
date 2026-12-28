@@ -469,6 +469,39 @@ class TestAddonsSystem(unittest.TestCase):
                 mod._safe_extract_tarball(str(chain_tar), dest)
             self.assertFalse(os.path.exists(os.path.join(td, "pwned.txt")))
 
+            # Order-dependent symlink escape: symlink created first traverses symlink created later with '..'
+            (Path(td) / "outside.json").write_text('{"id":"evil"}', encoding="utf-8")
+            fwd_tar = Path(td) / "forward-symlink-escape.tar.gz"
+            with tarfile.open(fwd_tar, "w:gz") as tf:
+                s1 = tarfile.TarInfo("addon.json")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = "a/b/c/../../outside.json"
+                tf.addfile(s1)
+
+                s2 = tarfile.TarInfo("a/b/c")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = ".."
+                tf.addfile(s2)
+
+            dest_fwd = os.path.join(td, "extract_fwd")
+            with self.assertRaises(ValueError):
+                mod._safe_extract_tarball(str(fwd_tar), dest_fwd)
+            self.assertFalse(os.path.lexists(os.path.join(dest_fwd, "addon.json")))
+
+            # Safe internal symlink still extracts cleanly
+            safe_sym_tar = Path(td) / "safe-sym.tar.gz"
+            with tarfile.open(safe_sym_tar, "w:gz") as tf:
+                f = tarfile.TarInfo("real.txt")
+                f.size = 2
+                tf.addfile(f, io.BytesIO(b"ok"))
+                s = tarfile.TarInfo("alias.txt")
+                s.type = tarfile.SYMTYPE
+                s.linkname = "real.txt"
+                tf.addfile(s)
+            dest_safe = os.path.join(td, "extract_safe")
+            mod._safe_extract_tarball(str(safe_sym_tar), dest_safe)
+            self.assertEqual((Path(dest_safe) / "alias.txt").read_text(encoding="utf-8"), "ok")
+
             # Decompression bomb exceeding uncompressed extraction limit
             bomb_tar = Path(td) / "bomb.tar.gz"
             with tarfile.open(bomb_tar, "w:gz") as tf:
@@ -514,10 +547,38 @@ class TestAddonsSystem(unittest.TestCase):
         self.assertIn("root.actionErrorActive = true", addon_proc)
         self.assertIn("root.actionErrorActive = false", addon_proc)
         run_cli = qml.split("function runAddonCli(args)", 1)[1].split("function runAddonAction", 1)[0]
-        self.assertIn("addonProc.activeKey === key", run_cli)
+        self.assertIn("addonQueue[addonQueue.length - 1]", run_cli)
+        self.assertIn("addonProc.running ? addonProc.activeKey", run_cli)
         self.assertIn("Util.fileUrl(modelData.cardQmlPath)", qml)
         solaar_proc = qml.split("id: solaarProc", 1)[1].split("function pumpSolaar()", 1)[0]
         self.assertIn("root.onBackendError(text)", solaar_proc)
+
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if js_exe:
+            harness = r"""
+function assert(c, m) { if (!c) throw new Error(m); }
+var addonProc = { running: true, activeKey: JSON.stringify(["enable", "a"]) };
+var addonQueue = [];
+function runAddonCli(args) {
+  var key = JSON.stringify(args);
+  var lastKey = addonQueue.length > 0
+    ? JSON.stringify(addonQueue[addonQueue.length - 1])
+    : (addonProc.running ? addonProc.activeKey : "");
+  if (key === lastKey) return;
+  addonQueue = addonQueue.concat([args]);
+}
+runAddonCli(["enable", "a"]); // consecutive duplicate of active command -> skipped
+assert(addonQueue.length === 0, "expected duplicate active skipped");
+runAddonCli(["disable", "a"]); // opposing command -> queued
+runAddonCli(["disable", "a"]); // consecutive duplicate of tail -> skipped
+runAddonCli(["enable", "a"]); // toggle back after opposing command -> preserved
+assert(addonQueue.length === 2, "expected Enable->Disable->Enable preserved");
+assert(addonQueue[0][0] === "disable" && addonQueue[1][0] === "enable", "wrong order");
+console.log("DEDUP_OK");
+"""
+            r = subprocess.run([js_exe, "-e", harness], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("DEDUP_OK", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()
