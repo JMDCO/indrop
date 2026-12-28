@@ -31,6 +31,7 @@ BarWidget {
   onAddonsViewChanged: if (addonsView) { root.finishEditing(true); root.cancelResetConfirm() }
   property var addonQueue: []
   property bool persisting: true
+  property bool loaderOutdated: false
   property bool logitech: false
   property bool solaarInstalled: true
   property bool solaarDismissed: false
@@ -125,7 +126,45 @@ BarWidget {
   }
   readonly property var tabOptions: tabDevices.map(function(d) { return { value: d.id, label: d.asleep ? strings.t("tab.asleep").arg(tabLabel(d)) : tabLabel(d), icon: d.role === "pointer" ? "" : "\u{F030C}", tooltip: d.role === "pointer" ? d.name : strings.t("keyboardPointer.tooltip").arg(d.name) } })
 
+  // Omarchy 4.x panel contract (Bar.findPanelWidget requires opened/open/close).
+  readonly property bool opened: popupOpen
+  function open() { popupOpen = true }
   function close() { popupOpen = false }
+  function toggle() { popupOpen = !popupOpen }
+
+  function deviceById(devId) {
+    for (var i = 0; i < devices.length; i++)
+      if (devices[i].id === devId) return devices[i]
+    return null
+  }
+
+  function ipcTarget() {
+    if (root.bar && typeof root.bar.findPanelWidget === "function") {
+      var w = root.bar.findPanelWidget(root.moduleName)
+      if (w) return w
+    }
+    return root
+  }
+
+  function ipcOpen() {
+    var w = ipcTarget()
+    if (w && typeof w.open === "function") w.open()
+    else root.open()
+  }
+
+  function ipcClose() {
+    if (typeof root.broadcast === "function") root.broadcast("close")
+    else root.close()
+  }
+
+  function ipcToggle() {
+    var items = (root.bar && typeof root.bar.moduleWidgets === "function")
+      ? root.bar.moduleWidgets(root.moduleName) : [root]
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].opened === true) { ipcClose(); return }
+    }
+    ipcOpen()
+  }
 
   function refresh() {
     if (!listProc.running) {
@@ -341,6 +380,7 @@ BarWidget {
           root.devices = (r.devices || []).slice(0, 32)
           if (!root.actionErrorActive) root.errorText = ""
           root.persisting = !!r.persisting
+          root.loaderOutdated = !!r.loaderOutdated
           root.logitech = !!r.logitech
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
@@ -559,12 +599,12 @@ BarWidget {
     else { root.finishEditing(false); addonsView = false; cancelResetConfirm() }
   }
 
-  // omarchy-shell jmdco.indrop toggle | open | close
+  // omarchy-shell jmdco.indrop toggle | open | close (and shell summon/hide/toggle)
   IpcHandler {
     target: "jmdco.indrop"
-    function open(): void { root.popupOpen = true }
-    function close(): void { root.popupOpen = false }
-    function toggle(): void { root.popupOpen = !root.popupOpen }
+    function open(): void { root.ipcOpen() }
+    function close(): void { root.ipcClose() }
+    function toggle(): void { root.ipcToggle() }
   }
 
   WidgetButton {
@@ -919,7 +959,7 @@ BarWidget {
     property string maxLabel: strings.t("scale.faster")
     property string note: ""
     signal moved(real v)
-    signal released(real v)
+    signal released(real v, string targetDevId)
     width: parent ? parent.width : 0
     spacing: Style.space(2)
 
@@ -1079,7 +1119,7 @@ BarWidget {
       n = snap(n)
       sr.animateDisplay = true
       sr.displayNum = n
-      sr.released(n)
+      sr.released(n, sr.deviceKey)
     }
 
     function cancelTyped() {
@@ -1123,13 +1163,17 @@ BarWidget {
       root.sliderRows = root.sliderRows.concat([sr])
     }
     // Wheel / touchpad scroll updates the display immediately but applies once,
-    // shortly after scrolling pauses.
+    // shortly after scrolling pauses. Remember which device was scrolled so
+    // switching tabs during the debounce flushes to that device, not the new tab.
     property bool wheelPending: false
+    property string wheelDeviceId: ""
     function flushWheel() {
       if (!sr.wheelPending) return
       wheelApply.stop()
+      var targetId = sr.wheelDeviceId || sr.deviceKey
       sr.wheelPending = false
-      sr.released(sr.displayNum)
+      sr.wheelDeviceId = ""
+      sr.released(sr.displayNum, targetId)
     }
     Timer {
       id: wheelApply
@@ -1150,6 +1194,7 @@ BarWidget {
     onDeviceKeyChanged: {
       endEdit()
       sr.flushWheel()
+      wheelLayer.accum = 0
       animateDisplay = false
       displayNum = value
       animateDisplay = true
@@ -1341,7 +1386,7 @@ BarWidget {
           sr.pointerRelease = false
           sr.displayNum = shown
           slider.liveValue = sr.toSlider(shown)
-          sr.released(shown)
+          sr.released(shown, sr.deviceKey)
         }
       }
 
@@ -1387,6 +1432,7 @@ BarWidget {
             sr.animateDisplay = false
             sr.displayNum = shown
             slider.liveValue = sr.toSlider(shown)
+            if (!sr.wheelPending) sr.wheelDeviceId = sr.deviceKey
             sr.wheelPending = true
             if (event.phase === Qt.ScrollEnd) sr.flushWheel()
             else wheelApply.restart()
@@ -1641,7 +1687,10 @@ BarWidget {
         minimum: 0
         maximum: 2
         step: 0.05
-        onReleased: function(x) { root.setValue(card.dev.id, "sensitivity", root.shownToSensitivity(x)) }
+        onReleased: function(x, devId) {
+          var id = devId || card.dev.id
+          if (id) root.setValue(id, "sensitivity", root.shownToSensitivity(x))
+        }
       }
 
       ChoiceRow {
@@ -1680,7 +1729,11 @@ BarWidget {
         note: card.dev.kind === "touchpad" ? strings.t("setting.scroll_factor.hint") : ""
         label: strings.t("setting.scroll_factor")
         value: root.scrollShown(card.dev)
-        onReleased: function(x) { root.setValue(card.dev.id, "scroll_factor", root.shownToScroll(x, card.dev)) }
+        onReleased: function(x, devId) {
+          var id = devId || card.dev.id
+          var dev = (devId && root.deviceById(devId)) || card.dev
+          if (id) root.setValue(id, "scroll_factor", root.shownToScroll(x, dev))
+        }
       }
 
       SwitchRow {
@@ -1708,15 +1761,24 @@ BarWidget {
         onPicked: function(x) {
           var devId = card.dev.id
           if (x === "off") {
-            if (card.dev.kind === "trackpoint" || (card.dev.defaults && card.dev.defaults.scroll_method === "on_button_down"))
+            if (card.dev.kind === "trackpoint" || (card.dev.defaults && card.dev.defaults.scroll_method === "on_button_down")) {
               root.setValue(devId, "scroll_method", "no_scroll")
-            else
-              root.resetKeys(devId, "scroll_method,scroll_button")
+              if (card.v.scroll_button_lock) root.setValue(devId, "scroll_button_lock", false)
+            } else {
+              root.resetKeys(devId, "scroll_method,scroll_button,scroll_button_lock")
+            }
           } else {
             root.setValue(devId, "scroll_method", "on_button_down")
             root.setValue(devId, "scroll_button", Number(x))
           }
         }
+      }
+
+      SwitchRow {
+        visible: card.has("scroll_button_lock") && !(card.dev.caps && card.dev.caps.verticalWheel) && card.v.scroll_method === "on_button_down"
+        label: strings.t("setting.scroll_button_lock")
+        checked: !!card.v.scroll_button_lock
+        onToggled: root.setValue(card.dev.id, "scroll_button_lock", !card.v.scroll_button_lock)
       }
     }
 
@@ -1878,6 +1940,12 @@ BarWidget {
       clip: true
       boundsBehavior: Flickable.StopAtBounds
       interactive: !root.dragging && !root.editing
+      Keys.onEscapePressed: function(event) {
+        event.accepted = true
+        if (root.resetConfirmId !== "") root.cancelResetConfirm()
+        else if (root.addonsView) root.addonsView = false
+        else root.close()
+      }
 
       // Passive observer: finish text editing on an outside press without
       // taking the click away from buttons, checkboxes, tabs, or sliders.
@@ -1947,6 +2015,19 @@ BarWidget {
           Dim { width: parent.width; text: strings.t("persist.missing") }
           Button {
             text: strings.t("persist.enable")
+            bordered: true
+            fontSize: Style.font.caption
+            onClicked: root.installLoader()
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: !root.addonsView && root.loaded && root.persisting && root.loaderOutdated
+          Dim { width: parent.width; text: strings.t("persist.outdated") }
+          Button {
+            text: strings.t("persist.update")
             bordered: true
             fontSize: Style.font.caption
             onClicked: root.installLoader()

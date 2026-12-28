@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4
+
+      - name: Syntax and JSON checks
+        run: |
+          python3 -m py_compile bin/indrop scripts/build-addon.py addons/trackpad-autotune/bin/indrop-autotune
+          luac -p hypr/indrop.lua
+          python3 -c '
+          import json, pathlib
+          for p in [
+              "manifest.json",
+              "i18n/en.json",
+              "addons/catalog.json",
+              "addons/trackpad-autotune/addon.json",
+          ]:
+              json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+          '
+
+      - name: Run unit test suite
+        run: python3 -m unittest discover -s tests -v
