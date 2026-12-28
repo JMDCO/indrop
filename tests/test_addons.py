@@ -397,5 +397,188 @@ class TestAddonsSystem(unittest.TestCase):
             self.assertTrue(r_open["launched"])
             self.assertEqual(popen.call_args[0][0], ["/usr/bin/solaar"])
 
+    def test_companion_already_installed_and_cmd_list_recommended(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+
+            # Installing an already-installed companion must succeed without NameError
+            with mock.patch.object(mod.shutil, "which", side_effect=lambda x: "/usr/bin/solaar" if x == "solaar" else None):
+                r_inst = mod.cmd_addons_install("solaar")
+            self.assertTrue(r_inst["ok"])
+            self.assertTrue(r_inst["alreadyInstalled"])
+            self.assertIn("solaar", [a["id"] for a in r_inst["addons"]["installed"]])
+
+            # cmd_list() must pass discovered devices to build_addons_payload() so recommended works in UI
+            fake_devs = [{
+                "id": "3/46d/c548:usb",
+                "vendor": "046D",
+                "logitech": True,
+                "hyprNames": ["logitech-g305"],
+                "settings": ["sensitivity"],
+                "values": {"sensitivity": 0.0},
+                "defaults": {"sensitivity": 0.0},
+                "overridden": [],
+            }]
+            with mock.patch.object(mod, "build_devices", return_value=(fake_devs, True)), \
+                 mock.patch.object(mod, "update_links", side_effect=lambda d: d), \
+                 mock.patch.object(mod, "sync_links", side_effect=lambda d: d), \
+                 mock.patch.object(mod, "with_values", side_effect=lambda d: d), \
+                 mock.patch.object(mod, "loader_installed", return_value=True), \
+                 mock.patch.object(mod.shutil, "which", return_value=None):
+                res = mod.cmd_list()
+            self.assertTrue(res["ok"])
+            solaar = next(a for a in res["addons"]["available"] if a["id"] == "solaar")
+            self.assertTrue(solaar["recommended"])
+
+    def test_chained_symlink_tar_slip_decompression_bomb_and_https_redirect(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+
+            # Chained symlink tar-slip: a/b/c -> .., a/b/c/d -> ../.., a/b/c/d/pwned
+            chain_tar = Path(td) / "chain.tar.gz"
+            with tarfile.open(chain_tar, "w:gz") as tf:
+                s1 = tarfile.TarInfo("a/b/c")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = ".."
+                tf.addfile(s1)
+
+                s2 = tarfile.TarInfo("a/b/c/d")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = "../.."
+                tf.addfile(s2)
+
+                f1 = tarfile.TarInfo("a/b/c/d/pwned.txt")
+                payload = b"escaped"
+                f1.size = len(payload)
+                tf.addfile(f1, io.BytesIO(payload))
+
+            dest = os.path.join(td, "extract_chain")
+            with self.assertRaises(ValueError):
+                mod._safe_extract_tarball(str(chain_tar), dest)
+            self.assertFalse(os.path.exists(os.path.join(td, "pwned.txt")))
+
+            # Order-dependent symlink escape: symlink created first traverses symlink created later with '..'
+            (Path(td) / "outside.json").write_text('{"id":"evil"}', encoding="utf-8")
+            fwd_tar = Path(td) / "forward-symlink-escape.tar.gz"
+            with tarfile.open(fwd_tar, "w:gz") as tf:
+                s1 = tarfile.TarInfo("addon.json")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = "a/b/c/../../outside.json"
+                tf.addfile(s1)
+
+                s2 = tarfile.TarInfo("a/b/c")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = ".."
+                tf.addfile(s2)
+
+            dest_fwd = os.path.join(td, "extract_fwd")
+            with self.assertRaises(ValueError):
+                mod._safe_extract_tarball(str(fwd_tar), dest_fwd)
+            self.assertFalse(os.path.lexists(os.path.join(dest_fwd, "addon.json")))
+
+            # Safe internal symlink still extracts cleanly
+            safe_sym_tar = Path(td) / "safe-sym.tar.gz"
+            with tarfile.open(safe_sym_tar, "w:gz") as tf:
+                f = tarfile.TarInfo("real.txt")
+                f.size = 2
+                tf.addfile(f, io.BytesIO(b"ok"))
+                s = tarfile.TarInfo("alias.txt")
+                s.type = tarfile.SYMTYPE
+                s.linkname = "real.txt"
+                tf.addfile(s)
+            dest_safe = os.path.join(td, "extract_safe")
+            mod._safe_extract_tarball(str(safe_sym_tar), dest_safe)
+            self.assertEqual((Path(dest_safe) / "alias.txt").read_text(encoding="utf-8"), "ok")
+
+            # Decompression bomb exceeding uncompressed extraction limit
+            bomb_tar = Path(td) / "bomb.tar.gz"
+            with tarfile.open(bomb_tar, "w:gz") as tf:
+                info = tarfile.TarInfo("big.bin")
+                blob = b"\x00" * 4096
+                info.size = len(blob)
+                tf.addfile(info, io.BytesIO(blob))
+            with mock.patch.object(mod, "ADDON_MAX_EXTRACT_BYTES", 1024):
+                with self.assertRaises(ValueError):
+                    mod._safe_extract_tarball(str(bomb_tar), os.path.join(td, "extract_bomb"))
+
+            # HTTPS-only redirect handler blocks downgrade to http://
+            handler = mod._HttpsOnlyRedirectHandler()
+            req = mod.urllib.request.Request("https://example.com/addon.tar.gz")
+            with self.assertRaises(ValueError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/addon.tar.gz")
+            ok_req = handler.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/addon.tar.gz")
+            self.assertEqual(ok_req.full_url, "https://objects.githubusercontent.com/addon.tar.gz")
+
+    def test_pack_local_source_checksum_mismatch_leaves_no_cache_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_plugin = os.path.join(td, "plugin")
+            self._make_mock_addon(fake_plugin, "demo-addon")
+            env = {
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_CONFIG_HOME": os.path.join(td, "config"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_CACHE_HOME": os.path.join(td, "cache"),
+            }
+            mod = load_indrop(env)
+            cache_path = mod.addon_cache_path("demo-addon", "1.0.0")
+            with self.assertRaises(ValueError):
+                mod._pack_local_source_to_tarball(
+                    os.path.join(fake_plugin, "addons", "demo-addon"),
+                    cache_path,
+                    expected_sha256="0" * 64,
+                )
+            self.assertFalse(os.path.exists(cache_path))
+
+    def test_barwidget_addon_error_persistence_dedup_and_file_url(self):
+        qml = Path(QML_WIDGET).read_text(encoding="utf-8")
+        addon_proc = qml.split("id: addonProc", 1)[1].split("function pumpAddon()", 1)[0]
+        self.assertIn("root.actionErrorActive = true", addon_proc)
+        self.assertIn("root.actionErrorActive = false", addon_proc)
+        run_cli = qml.split("function runAddonCli(args)", 1)[1].split("function runAddonAction", 1)[0]
+        self.assertIn("addonQueue[addonQueue.length - 1]", run_cli)
+        self.assertIn("addonProc.running ? addonProc.activeKey", run_cli)
+        self.assertIn("Util.fileUrl(modelData.cardQmlPath)", qml)
+        solaar_proc = qml.split("id: solaarProc", 1)[1].split("function pumpSolaar()", 1)[0]
+        self.assertIn("root.onBackendError(text)", solaar_proc)
+
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if js_exe:
+            harness = r"""
+function assert(c, m) { if (!c) throw new Error(m); }
+var addonProc = { running: true, activeKey: JSON.stringify(["enable", "a"]) };
+var addonQueue = [];
+function runAddonCli(args) {
+  var key = JSON.stringify(args);
+  var lastKey = addonQueue.length > 0
+    ? JSON.stringify(addonQueue[addonQueue.length - 1])
+    : (addonProc.running ? addonProc.activeKey : "");
+  if (key === lastKey) return;
+  addonQueue = addonQueue.concat([args]);
+}
+runAddonCli(["enable", "a"]); // consecutive duplicate of active command -> skipped
+assert(addonQueue.length === 0, "expected duplicate active skipped");
+runAddonCli(["disable", "a"]); // opposing command -> queued
+runAddonCli(["disable", "a"]); // consecutive duplicate of tail -> skipped
+runAddonCli(["enable", "a"]); // toggle back after opposing command -> preserved
+assert(addonQueue.length === 2, "expected Enable->Disable->Enable preserved");
+assert(addonQueue[0][0] === "disable" && addonQueue[1][0] === "enable", "wrong order");
+console.log("DEDUP_OK");
+"""
+            r = subprocess.run([js_exe, "-e", harness], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("DEDUP_OK", r.stdout)
+
 if __name__ == "__main__":
     unittest.main()
