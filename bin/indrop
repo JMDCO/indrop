@@ -512,6 +512,8 @@ def cmd_solaar_refresh():
                 log("solaar-refresh", "solaar show failed: " + str(e))
                 if os.path.exists(SOLAAR_CACHE):
                     os.utime(SOLAAR_CACHE, None)
+                else:
+                    atomic_write(SOLAAR_CACHE, "{}")
                 return {"ok": False, "error": str(e)[:200]}
             if r.returncode != 0:
                 log("solaar-refresh", "solaar show failed: " + (r.stderr or r.stdout or f"exit {r.returncode}"))
@@ -768,7 +770,8 @@ def coerce(key, raw):
         v = float(raw)
         if not (spec[1] <= v <= spec[2]):
             raise ValueError(f"{key} must be between {spec[1]} and {spec[2]}")
-        return round(v, 3)
+        r = round(v, 3)
+        return 0.0 if r == 0 else r
     if t == "int":
         v = int(raw)
         if not (spec[1] <= v <= spec[2]):
@@ -1775,13 +1778,17 @@ def cmd_reset(devid, key=None):
                 if not data[hn]:
                     del data[hn]
         save_data(data)
-        remaining = {hn: dict(data.get(hn, {})) for hn in d["hyprNames"]}
+        remaining = {hn: dict(vals) for hn, vals in data.items() if vals}
     # Per-device values set at runtime can only be cleared by re-reading the config.
     errs = reload_hyprland("reset")
     # If saving is not enabled yet, `hyprctl reload` also clears every other live override;
-    # re-apply remaining saved keys for this device on partial resets so UI and Hyprland stay aligned.
-    if keys_to_clear is not None and not loader_installed():
+    # re-apply remaining saved keys for active devices so UI and Hyprland stay aligned.
+    if remaining and not loader_installed():
+        hd = hypr_devices()
+        active_mice = {m.get("name", "") for m in (hd or {}).get("mice", [])} if isinstance(hd, dict) else None
         for hn, vals in remaining.items():
+            if active_mice is not None and hn not in active_mice:
+                continue
             for k, raw_val in vals.items():
                 try:
                     apply_live(hn, k, coerce(k, raw_val))
@@ -1873,9 +1880,17 @@ def anon_devices(devices):
 
 
 def system_info(info, log_lines):
+    saving = "no"
+    if info["persisting"]:
+        saving = "yes (loader outdated)" if info.get("loaderOutdated") else "yes"
+    addons = info.get("addons") or []
+    addon_summary = ", ".join(
+        "%s%s (%s)" % (a["id"], " " + a["version"] if a.get("version") else "", "enabled" if a.get("enabled") else "disabled")
+        for a in addons
+    ) or "none"
     lines = ["InDrop: " + info["indrop"], "Omarchy: " + info["omarchy"], "Hyprland: " + info["hyprland"],
              "Kernel: " + info["kernel"], "Solaar installed: " + ("yes" if info["solaar"] else "no"),
-             "Saving enabled: " + ("yes" if info["persisting"] else "no"), "", "Pointer devices:"]
+             "Saving enabled: " + saving, "Add-ons: " + addon_summary, "", "Pointer devices:"]
     if not info["devices"]:
         lines.append("  (none detected)")
     for i, d in enumerate(info["devices"], 1):
@@ -1920,6 +1935,11 @@ def cmd_report(url_only=False):
         "kernel": first_line(["uname", "-r"]),
         "solaar": bool(shutil.which("solaar")),
         "persisting": loader_installed(),
+        "loaderOutdated": loader_outdated(),
+        "addons": [
+            {"id": a["id"], "version": a.get("version", ""), "enabled": bool(a.get("enabled"))}
+            for a in load_installed_addons()
+        ],
         "devices": anon_devices(devices),
     }
     log_lines = log_tail(15)
