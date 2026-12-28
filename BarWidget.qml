@@ -1775,7 +1775,9 @@ BarWidget {
         card.has("disable_while_typing") ||
         card.has("middle_button_emulation") ||
         card.has("left_handed") ||
-        card.has("drag_lock")
+        card.has("drag_lock") ||
+        card.has("tap_button_map") ||
+        card.has("drag_3fg")
       )
 
       SwitchRow {
@@ -1816,6 +1818,21 @@ BarWidget {
       }
 
       ChoiceRow {
+        visible: card.has("tap_button_map")
+        label: strings.t("setting.tap_button_map")
+        value: card.v.tap_button_map || "default"
+        options: [
+          { value: "default", label: strings.t("tapMap.default") },
+          { value: "lrm", label: strings.t("tapMap.lrm") },
+          { value: "lmr", label: strings.t("tapMap.lmr") }
+        ]
+        onPicked: function(x) {
+          if (x === "default") root.resetKeys(card.dev.id, "tap_button_map")
+          else root.setValue(card.dev.id, "tap_button_map", x)
+        }
+      }
+
+      ChoiceRow {
         visible: card.has("drag_lock")
         label: strings.t("setting.drag_lock")
         value: String(card.v.drag_lock || 0)
@@ -1825,6 +1842,23 @@ BarWidget {
           { value: "2", label: strings.t("dragLock.sticky") }
         ]
         onPicked: function(x) { root.setValue(card.dev.id, "drag_lock", Number(x)) }
+      }
+
+      ChoiceRow {
+        visible: card.has("drag_3fg")
+        label: strings.t("setting.drag_3fg")
+        value: String(card.v.drag_3fg || 0)
+        options: (card.dev.caps && card.dev.caps.fingers > 0 && card.dev.caps.fingers < 4)
+          ? [
+              { value: "0", label: strings.t("drag3fg.off") },
+              { value: "1", label: strings.t("drag3fg.three") }
+            ]
+          : [
+              { value: "0", label: strings.t("drag3fg.off") },
+              { value: "1", label: strings.t("drag3fg.three") },
+              { value: "2", label: strings.t("drag3fg.four") }
+            ]
+        onPicked: function(x) { root.setValue(card.dev.id, "drag_3fg", Number(x)) }
       }
     }
 

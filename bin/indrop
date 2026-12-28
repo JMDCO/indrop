@@ -90,7 +90,9 @@ KEYS = {
     "clickfinger_behavior": ("bool",),
     "disable_while_typing": ("bool",),
     "drag_lock": ("int", 0, 2),
+    "drag_3fg": ("int", 0, 2),
     "tap_and_drag": ("bool",),
+    "tap_button_map": ("enum", ["lrm", "lmr"]),
     "middle_button_emulation": ("bool",),
     "scroll_method": ("enum", ["2fg", "edge", "on_button_down", "no_scroll"]),
     "scroll_button": ("int", 0, 0x2FF),
@@ -101,7 +103,8 @@ KEYS = {
 # Returns None when Hyprland has no global option for this key+kind.
 def global_option(key, kind):
     touch_keys = {"natural_scroll", "scroll_factor", "tap_to_click", "clickfinger_behavior",
-                  "disable_while_typing", "drag_lock", "tap_and_drag", "middle_button_emulation"}
+                  "disable_while_typing", "drag_lock", "drag_3fg", "tap_and_drag",
+                  "tap_button_map", "middle_button_emulation"}
     if kind == "touchpad" and key in touch_keys:
         return "input:touchpad:" + key
     if key == "middle_button_emulation":
@@ -910,7 +913,9 @@ def build_devices():
 
         settings = ["sensitivity", "accel_profile", "natural_scroll", "scroll_factor", "left_handed"]
         if kind == "touchpad":
-            settings += ["tap_to_click", "tap_and_drag", "drag_lock", "disable_while_typing"]
+            settings += ["tap_to_click", "tap_and_drag", "drag_lock", "tap_button_map", "disable_while_typing"]
+            if caps["fingers"] == 0 or caps["fingers"] >= 3:
+                settings += ["drag_3fg"]
             settings += ["clickfinger_behavior"] if caps["clickpad"] else ["middle_button_emulation"]
         else:
             if "middle" not in buttons:
@@ -992,8 +997,8 @@ def with_values(devices):
                 if opt not in cache:
                     cache[opt] = hypr_option(opt)
                 default = cache[opt]
-            if key == "accel_profile" and not default:
-                default = ""  # libinput default (adaptive for most devices)
+            if key in ("accel_profile", "tap_button_map") and not default:
+                default = ""  # libinput default
             defaults[key] = default
             v = None
             for hn in d["hyprNames"]:
