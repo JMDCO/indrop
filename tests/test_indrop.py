@@ -1052,5 +1052,94 @@ console.log("TICKS_OK");
         self.assertIn("TICKS_OK", r.stdout)
 
 
+class TestWheelFlushIpcAndEscape(unittest.TestCase):
+    def test_wheel_flush_targets_scrolled_device_on_tab_switch(self):
+        qml = read_text(QML_WIDGET)
+        self.assertIn("property string wheelDeviceId:", qml)
+        self.assertIn("var targetId = sr.wheelDeviceId || sr.deviceKey", qml)
+        self.assertIn("if (!sr.wheelPending) sr.wheelDeviceId = sr.deviceKey", qml)
+        self.assertIn("var dev = (devId && root.deviceById(devId)) || card.dev", qml)
+        self.assertIn("wheelLayer.accum = 0", qml.split("onDeviceKeyChanged:", 1)[1].split("onValueChanged:", 1)[0])
+
+    def test_multimonitor_ipc_panel_contract_and_escape(self):
+        qml = read_text(QML_WIDGET)
+        self.assertIn("readonly property bool opened: popupOpen", qml)
+        self.assertIn("function open() { popupOpen = true }", qml)
+        self.assertIn("function close() { popupOpen = false }", qml)
+        self.assertIn("root.bar.findPanelWidget(root.moduleName)", qml)
+        self.assertIn('root.broadcast("close")', qml)
+        ipc = qml.split("IpcHandler {", 1)[1].split("\n  }", 1)[0]
+        self.assertIn("root.ipcOpen()", ipc)
+        self.assertIn("root.ipcClose()", ipc)
+        self.assertIn("root.ipcToggle()", ipc)
+
+        flick = qml.split("id: panelFlick", 1)[1].split("id: editDismissOverlay", 1)[0]
+        self.assertIn("Keys.onEscapePressed:", flick)
+        self.assertIn("root.cancelResetConfirm()", flick)
+        self.assertIn("root.addonsView = false", flick)
+        self.assertIn("root.close()", flick)
+
+        js_exe = shutil.which("bun") or shutil.which("node")
+        if not js_exe:
+            self.skipTest("node/bun not installed on PATH")
+        # Simulate multi-monitor IPC routing behavior directly in JS
+        harness = r"""
+function assert(c, m) { if (!c) throw new Error(m); }
+function makeWidget(name, bar) {
+  var w = {
+    name: name, moduleName: "jmdco.indrop", bar: bar, popupOpen: false,
+    get opened() { return this.popupOpen },
+    open: function() { this.popupOpen = true },
+    close: function() { this.popupOpen = false },
+    broadcast: function(m) {
+      var list = bar.moduleWidgets(this.moduleName);
+      for (var i = 0; i < list.length; i++) list[i][m]();
+    },
+    ipcTarget: function() {
+      var found = this.bar.findPanelWidget(this.moduleName);
+      return found || this;
+    },
+    ipcOpen: function() { this.ipcTarget().open(); },
+    ipcClose: function() { this.broadcast("close"); },
+    ipcToggle: function() {
+      var items = this.bar.moduleWidgets(this.moduleName);
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].opened === true) { this.ipcClose(); return; }
+      }
+      this.ipcOpen();
+    }
+  };
+  return w;
+}
+var focused = "DP-2";
+var widgets = [];
+var bar = {
+  moduleWidgets: function() { return widgets; },
+  findPanelWidget: function() {
+    for (var i = 0; i < widgets.length; i++) if (widgets[i].name === focused) return widgets[i];
+    return widgets[0];
+  }
+};
+var w1 = makeWidget("DP-1", bar);
+var w2 = makeWidget("DP-2", bar);
+widgets.push(w1, w2);
+// IPC always arrives on first monitor's widget (w1), but focused monitor is DP-2 (w2)
+w1.ipcToggle();
+assert(!w1.opened && w2.opened, "toggle must open focused monitor DP-2");
+// Focus switches to DP-1; toggle must close DP-2 rather than opening a second popup on DP-1
+focused = "DP-1";
+w1.ipcToggle();
+assert(!w1.opened && !w2.opened, "toggle while open on DP-2 must close DP-2");
+w1.ipcOpen();
+assert(w1.opened && !w2.opened, "open must target focused monitor DP-1");
+w1.ipcClose();
+assert(!w1.opened && !w2.opened, "close must broadcast to all monitors");
+console.log("IPC_JS_OK");
+"""
+        r = subprocess.run([js_exe, "-e", harness], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("IPC_JS_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
