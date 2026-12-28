@@ -30,6 +30,7 @@ BarWidget {
   property bool addonsView: false
   property var addonQueue: []
   property bool persisting: true
+  property bool loaderOutdated: false
   property bool logitech: false
   property bool solaarInstalled: true
   property bool solaarDismissed: false
@@ -378,6 +379,7 @@ BarWidget {
           root.devices = (r.devices || []).slice(0, 32)
           if (!root.actionErrorActive) root.errorText = ""
           root.persisting = !!r.persisting
+          root.loaderOutdated = !!r.loaderOutdated
           root.logitech = !!r.logitech
           root.solaarInstalled = !!r.solaar
           root.solaarDismissed = !!r.solaarPromptDismissed
@@ -1988,6 +1990,19 @@ BarWidget {
           Dim { width: parent.width; text: strings.t("persist.missing") }
           Button {
             text: strings.t("persist.enable")
+            bordered: true
+            fontSize: Style.font.caption
+            onClicked: root.installLoader()
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: !root.addonsView && root.loaded && root.persisting && root.loaderOutdated
+          Dim { width: parent.width; text: strings.t("persist.outdated") }
+          Button {
+            text: strings.t("persist.update")
             bordered: true
             fontSize: Style.font.caption
             onClicked: root.installLoader()

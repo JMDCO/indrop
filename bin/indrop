@@ -1029,6 +1029,17 @@ def loader_installed():
     return os.path.exists(LOADER_DEST) and has_indrop_require(text)
 
 
+def loader_outdated():
+    """True when the Hyprland loader is installed but differs from the plugin's bundled copy."""
+    if not loader_installed() or not os.path.exists(LOADER_SRC):
+        return False
+    try:
+        with open(LOADER_SRC, "rb") as src, open(LOADER_DEST, "rb") as dst:
+            return src.read() != dst.read()
+    except OSError:
+        return False
+
+
 def find_device(devid):
     devices, _ = build_devices()
     update_links(devices)
@@ -1705,6 +1716,7 @@ def cmd_list():
     devices, hypr_ok = build_devices()
     sync_links(update_links(devices))
     return {"ok": True, "hyprland": hypr_ok, "persisting": loader_installed(),
+            "loaderOutdated": loader_outdated(),
             "dataFile": DATA_FILE, "devices": with_values(devices),
             "logitech": any(d["logitech"] for d in devices),
             "solaar": bool(shutil.which("solaar")),
@@ -1788,7 +1800,9 @@ def cmd_install_hypr():
     if os.path.exists(LOADER_DEST):
         shutil.copy2(LOADER_DEST, LOADER_DEST + ".bak." + stamp)
         backups.append(LOADER_DEST + ".bak." + stamp)
-    shutil.copy2(LOADER_SRC, LOADER_DEST)
+    with open(LOADER_SRC, encoding="utf-8") as f:
+        loader_text = f.read()
+    atomic_write(LOADER_DEST, loader_text)
     with open(HYPRLAND_LUA, encoding="utf-8") as f:
         text = f.read()
     if not has_indrop_require(text):
@@ -1929,7 +1943,7 @@ def main(argv):
         elif cmd == "reset" and len(args) in (1, 2):
             res = cmd_reset(*args)
         elif cmd == "status":
-            res = {"ok": True, "persisting": loader_installed(), "dataFile": DATA_FILE}
+            res = {"ok": True, "persisting": loader_installed(), "loaderOutdated": loader_outdated(), "dataFile": DATA_FILE}
         elif cmd == "solaar-install":
             res = cmd_solaar_install()
         elif cmd == "snap-set" and len(args) == 2:
