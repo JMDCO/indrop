@@ -1745,15 +1745,24 @@ BarWidget {
         onPicked: function(x) {
           var devId = card.dev.id
           if (x === "off") {
-            if (card.dev.kind === "trackpoint" || (card.dev.defaults && card.dev.defaults.scroll_method === "on_button_down"))
+            if (card.dev.kind === "trackpoint" || (card.dev.defaults && card.dev.defaults.scroll_method === "on_button_down")) {
               root.setValue(devId, "scroll_method", "no_scroll")
-            else
-              root.resetKeys(devId, "scroll_method,scroll_button")
+              if (card.v.scroll_button_lock) root.setValue(devId, "scroll_button_lock", false)
+            } else {
+              root.resetKeys(devId, "scroll_method,scroll_button,scroll_button_lock")
+            }
           } else {
             root.setValue(devId, "scroll_method", "on_button_down")
             root.setValue(devId, "scroll_button", Number(x))
           }
         }
+      }
+
+      SwitchRow {
+        visible: card.has("scroll_button_lock") && !(card.dev.caps && card.dev.caps.verticalWheel) && card.v.scroll_method === "on_button_down"
+        label: strings.t("setting.scroll_button_lock")
+        checked: !!card.v.scroll_button_lock
+        onToggled: root.setValue(card.dev.id, "scroll_button_lock", !card.v.scroll_button_lock)
       }
     }
 

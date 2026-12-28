@@ -36,6 +36,7 @@
   "setting.left_handed": "Left-handed (swap buttons)",
   "setting.drag_lock": "Drag lock",
   "setting.scroll_button": "Hold a button and move to scroll",
+  "setting.scroll_button_lock": "Lock scroll button (click to toggle)",
   "accel.default": "Default",
   "accel.adaptive": "Adaptive",
   "accel.flat": "Flat",
